@@ -467,7 +467,7 @@ Describe 'Console data' {
 
 Describe 'Console windows' {
     It 'defines well-formed windows once the styles are in' {
-        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml) {
+        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml, $script:TenantXaml) {
             { [xml]($x.Replace('STYLES', $script:ConsoleStyles)) } | Should -Not -Throw
         }
     }
@@ -822,10 +822,132 @@ Describe 'Playbooks' {
     }
 }
 
+Describe 'Tenants' {
+    BeforeEach {
+        $script:SavedSignInPath = Join-Path $TestDrive '.mg/mg.authrecord.json'
+        $script:DataRoot = Join-Path $TestDrive 'data'
+        Remove-Item -Recurse -Force -LiteralPath (Join-Path $TestDrive '.mg'), $script:DataRoot -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive '.mg')
+    }
+    It 'lists tenants with a kept sign-in and those in tenants.json, once each' {
+        '{"username":"a@contoso.com","tenantId":"11111111-1111-1111-1111-111111111111"}' | Set-Content (Join-Path $TestDrive '.mg/mg.authrecord.json')
+        '{"username":"b@fabrikam.com","tenantId":"22222222-2222-2222-2222-222222222222"}' | Set-Content (Join-Path $TestDrive '.mg/mg.authrecord.22222222-2222-2222-2222-222222222222.json')
+        Save-KnownTenant -TenantId '11111111-1111-1111-1111-111111111111' -Name 'Contoso' -Domain 'contoso.onmicrosoft.com' -Account 'a@contoso.com'
+        $r = @(Get-KnownTenants)
+        $r.Count | Should -Be 2
+        ($r | Where-Object TenantId -EQ '11111111-1111-1111-1111-111111111111').Label | Should -Be 'Contoso (contoso.onmicrosoft.com)'
+        ($r | Where-Object TenantId -EQ '22222222-2222-2222-2222-222222222222').Label | Should -Be '22222222-2222-2222-2222-222222222222'
+    }
+    It 'keeps a name already saved when a later save has none, and saves no token' {
+        Save-KnownTenant -TenantId '11111111-1111-1111-1111-111111111111' -Name 'Contoso' -Domain 'contoso.com' -Account 'a@contoso.com'
+        Save-KnownTenant -TenantId '11111111-1111-1111-1111-111111111111' -Account 'a@contoso.com'
+        $saved = @(Get-Content -Raw (Join-Path $script:DataRoot 'tenants.json') | ConvertFrom-Json)
+        $saved.Count | Should -Be 1
+        $saved[0].Name | Should -Be 'Contoso'
+        @($saved[0].PSObject.Properties.Name) | Should -Be @('TenantId', 'Name', 'Domain', 'Account', 'LastUsedUtc')
+    }
+    It 'ignores a tenant id that is not a GUID' {
+        Save-KnownTenant -TenantId 'not-a-guid' -Name 'x'
+        Join-Path $script:DataRoot 'tenants.json' | Should -Not -Exist
+    }
+    It 'accepts a GUID or a domain, and nothing else' {
+        Test-TenantInput '11111111-1111-1111-1111-111111111111' | Should -BeNullOrEmpty
+        Test-TenantInput ' contoso.onmicrosoft.com ' | Should -BeNullOrEmpty
+        Test-TenantInput '' | Should -BeLike 'Enter*'
+        foreach ($bad in 'contoso', 'contoso.com; calc', '-x.com', '"a.com"', 'a..com') { Test-TenantInput $bad | Should -BeLike 'That is not*' }
+    }
+    It 'opens the console again for the tenant through Start-Console.cmd, keeping Run mode and the device code' {
+        $folder = Join-Path $TestDrive 'tool'
+        $null = New-Item -ItemType Directory -Force -Path $folder
+        $script = Join-Path $folder 'Perception-Audit-Console.ps1'
+        Set-Content -LiteralPath (Join-Path $folder 'Start-Console.cmd') -Value '@echo off'
+        $c = Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -AllowRun -DeviceCode -ScriptPath $script
+        $c.FilePath | Should -Be (Join-Path $folder 'Start-Console.cmd')
+        $c.ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com -AllowRun -DeviceCode'
+        (Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -ScriptPath $script).ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com'
+    }
+    It 'falls back to PowerShell with -Gui where there is no Start-Console.cmd, and refuses a bad tenant' {
+        $script = Join-Path $TestDrive 'other folder/Perception-Audit-Console.ps1'
+        $c = Get-SwitchCommand -Tenant '11111111-1111-1111-1111-111111111111' -ScriptPath $script
+        $c.ArgumentList | Should -BeLike "-NoProfile -STA -File `"$script`" -Gui -TenantId 11111111-1111-1111-1111-111111111111"
+        { Get-SwitchCommand -Tenant 'a.com & calc' -ScriptPath $script } | Should -Throw '*Not a tenant*'
+    }
+    It 'reads the tenant name and default domain' {
+        Mock Invoke-Graph { [pscustomobject]@{ value = @([pscustomobject]@{ id = 't1'; displayName = 'Contoso'; verifiedDomains = @([pscustomobject]@{ name = 'contoso.onmicrosoft.com'; isDefault = $false }, [pscustomobject]@{ name = 'contoso.com'; isDefault = $true }) }) } }
+        $i = Get-TenantInfo
+        $i.Name | Should -Be 'Contoso'
+        $i.Domain | Should -Be 'contoso.com'
+    }
+}
+
 Describe 'Run mode' {
+    It 'starts the Azure playbooks: a subscription by its GUID, a managed identity by its resource id in that subscription' {
+        $script:Identity.CanRun | Should -BeTrue
+        $script:Paths.CanRun | Should -BeTrue
+        Test-RunInput -Playbook $script:Paths -Kind 'azureSubscriptionId' -Value $script:Sub | Should -BeNullOrEmpty
+        Test-RunInput -Playbook $script:Paths -Kind 'azureSubscriptionId' -Value 'my-subscription' | Should -BeLike '*GUID*'
+        Test-RunInput -Playbook $script:Identity -Kind 'azureIdentityId' -Value $script:Mi -Subscription $script:Sub | Should -BeNullOrEmpty
+        Test-RunInput -Playbook $script:Identity -Kind 'azureIdentityId' -Value $script:Mi | Should -BeLike 'Choose the Azure subscription*'
+        Test-RunInput -Playbook $script:Identity -Kind 'azureIdentityId' -Value $script:Mi -Subscription '99999999-2222-3333-4444-555555555555' | Should -BeLike '*not in the chosen subscription*'
+        foreach ($bad in 'id-app', "/subscriptions/$($script:Sub)/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm1", "$($script:Mi)/../x") {
+            Test-RunInput -Playbook $script:Identity -Kind 'azureIdentityId' -Value $bad -Subscription $script:Sub | Should -BeLike '*Azure resource id*'
+        }
+    }
+    It 'sends the subscription with the managed identity, as the portal does' {
+        $b = New-RunSessionBody -Playbook $script:Identity -Kind 'azureIdentityId' -Value $script:Mi -Subscription $script:Sub
+        @($b.inputs).Count | Should -Be 2
+        $b.inputs[0].kind | Should -Be 'azureSubscriptionId'
+        $b.inputs[0].value | Should -Be $script:Sub
+        $b.inputs[1].value | Should -Be $script:Mi
+        $one = New-RunSessionBody -Playbook $script:Paths -Kind 'azureSubscriptionId' -Value $script:Sub
+        @($one.inputs).Count | Should -Be 1
+    }
+    It 'lists enabled subscriptions and the managed identities of one, named with their resource group' {
+        Mock Invoke-ArmList {
+            if ($Path -match '^/subscriptions\?') { @([pscustomobject]@{ subscriptionId = 's-1'; displayName = 'Prod'; state = 'Enabled' }, [pscustomobject]@{ subscriptionId = 's-2'; displayName = 'Old'; state = 'Disabled' }) }
+            else { @([pscustomobject]@{ id = $script:Mi; name = 'id-app' }) }
+        }
+        $s = Get-AzureChoices -Kind 'azureSubscriptionId'
+        @($s.Choices).Count | Should -Be 1
+        $s.Choices[0].Label | Should -Be 'Prod (s-1)'
+        $m = Get-AzureChoices -Kind 'azureIdentityId' -Subscription $script:Sub
+        $m.Choices[0].Label | Should -Be 'id-app (rg-app)'
+        $m.Choices[0].Value | Should -Be $script:Mi
+        Should -Invoke Invoke-ArmList -ParameterFilter { $Path -like "/subscriptions/$($script:Sub)/providers/Microsoft.ManagedIdentity/userAssignedIdentities*" }
+        { Get-AzureChoices -Kind 'azureIdentityId' -Subscription 'x' } | Should -Throw '*subscription first*'
+    }
+    It 'follows nextLink only within Azure Resource Manager' {
+        $script:ArmAccessToken = 'token'
+        $script:ArmCalls = 0
+        Mock Invoke-RestMethod {
+            $script:ArmCalls++
+            if ($script:ArmCalls -eq 1) { [pscustomobject]@{ value = @(1); nextLink = 'https://management.azure.com/subscriptions?page=2' } }
+            else { [pscustomobject]@{ value = @(2); nextLink = 'https://evil.example.com/next' } }
+        }
+        @(Invoke-ArmList '/subscriptions?api-version=2022-12-01') | Should -Be @(1, 2)
+        $script:ArmCalls | Should -Be 2
+        $script:ArmAccessToken = $null
+    }
+    It 'narrows recent items to those matching every word typed, in any case' {
+        $c = @(
+            [pscustomobject]@{ Value = 'da1'; Label = 'Suspicious sign-in from TOR (high, 2026-12-10)' }
+            [pscustomobject]@{ Value = 'da2'; Label = 'Code execution in AI agent activity (medium, 2026-12-15)' }
+            [pscustomobject]@{ Value = '1144'; Label = 'Incident 1144: Code execution attempt (medium, 2026-12-15)' }
+        )
+        @(Select-RunChoice -Choices $c -Text '').Count | Should -Be 3
+        @(Select-RunChoice -Choices $c -Text '  code   MEDIUM ').Value | Should -Be @('da2', '1144')
+        @(Select-RunChoice -Choices $c -Text 'da1').Value | Should -Be @('da1')
+        @(Select-RunChoice -Choices $c -Text '2026-12-15 incident').Value | Should -Be @('1144')
+        @(Select-RunChoice -Choices $c -Text 'nothing like this').Count | Should -Be 0
+        @(Select-RunChoice -Choices $c -Text '[(*').Count | Should -Be 0
+    }
     BeforeAll {
         $script:Triage = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p1'; uniqueName = 'triage-alert'; displayName = 'Triage an alert'; description = 'Triage one alert.'; acceptedInputTypes = @('defenderAlertId') })
-        $script:Recon = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p2'; uniqueName = 'map-exposure'; displayName = 'Map exposure'; description = 'Map one subscription.'; acceptedInputTypes = @('azureSubscriptionId', 'keyword') })
+        $script:Recon = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p2'; uniqueName = 'web-test'; displayName = 'Test a web app'; description = 'Test one web application.'; acceptedInputTypes = @('target', 'keyword') })
+        $script:Identity = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p5'; uniqueName = 'assess-identity-risk'; displayName = 'Assess identity risks'; description = ''; acceptedInputTypes = @('azureSubscriptionId', 'azureIdentityId') })
+        $script:Paths = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p6'; uniqueName = 'run-reconnaissance'; displayName = 'Identify attack paths'; description = ''; acceptedInputTypes = @('azureSubscriptionId') })
+        $script:Sub = '11111111-2222-3333-4444-555555555555'
+        $script:Mi = "/subscriptions/$($script:Sub)/resourceGroups/rg-app/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-app"
         $script:NoInput = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p3'; uniqueName = 'weekly-brief'; displayName = 'Weekly brief'; description = ''; acceptedInputTypes = @() })
     }
     It 'asks for the permission that starts sessions only when Run mode is on' {
@@ -840,7 +962,8 @@ Describe 'Run mode' {
     It 'offers only playbooks whose inputs are incidents, alerts, articles or keywords' {
         $script:Triage.CanRun | Should -BeTrue
         $script:Recon.CanRun | Should -BeFalse
-        $script:Recon.Reason | Should -BeLike '*azureSubscriptionId*Defender portal*'
+        $script:Recon.Reason | Should -BeLike '*a web application target*Defender portal*'
+        $script:Recon.WebUrl | Should -BeLike 'https://security.microsoft.com/*'
         $script:NoInput.CanRun | Should -BeTrue
         $script:NoInput.Inputs | Should -Be 'None'
     }
@@ -900,7 +1023,7 @@ Describe 'Run mode' {
         Mock Get-GraphAll { @([pscustomobject]@{ id = 'da1'; title = 'Alert one'; severity = 'high'; createdDateTime = '2026-12-10T08:00:00Z'; incidentId = '7' }) } -ParameterFilter { $Uri -like '*alerts_v2*' }
         $i = Get-RunInputChoices -Kind 'defenderIncidentId' -Days 7
         $i.Choices[0].Value | Should -Be '7'
-        $i.Choices[0].Label | Should -BeLike '7: Alert one*'
+        $i.Choices[0].Label | Should -BeLike 'Incident 7: Alert one*'
         $i.Note | Should -BeLike '*SecurityIncident.Read.All*'
     }
     It 'says when threat intelligence articles need a licence, and still offers articles from recent sessions' {

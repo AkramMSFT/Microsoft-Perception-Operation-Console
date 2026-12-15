@@ -1250,32 +1250,98 @@ function Initialize-Msal {
     Add-Type -Path (Join-Path $module.ModuleBase 'Dependencies/Core/Microsoft.Identity.Client.dll')
 }
 
-# A token for the Perception MCP server. A token still valid for five minutes is reused, then a silent refresh is tried, then the
-# Microsoft sign-in page opens in the browser. The Graph module's sign-in cannot be reused: it holds Graph tokens only.
+# A delegated token from MSAL for a resource other than Microsoft Graph: a silent refresh first, then the Microsoft sign-in page in the
+# browser. The Graph module's sign-in cannot be reused for these: it holds Graph tokens only.
+function Get-DelegatedToken {
+    param([string]$Scope, [string]$Tenant = 'organizations', [string]$Client = $script:GraphCliClientId, [string]$LoginHint, [int]$TimeoutMinutes = 5)
+    Initialize-Msal
+    if (-not $script:MsalApps) { $script:MsalApps = @{} }
+    $key = "$Client|$Tenant"
+    if (-not $script:MsalApps.ContainsKey($key)) {
+        $script:MsalApps[$key] = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($Client).WithAuthority("https://login.microsoftonline.com/$Tenant").WithRedirectUri('http://localhost').Build()
+    }
+    $app = $script:MsalApps[$key]
+    $scopes = [string[]]@($Scope)
+    $account = @($app.GetAccountsAsync().GetAwaiter().GetResult()) | Select-Object -First 1
+    if ($account) {
+        try { return $app.AcquireTokenSilent($scopes, $account).ExecuteAsync().GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
+    }
+    $builder = $app.AcquireTokenInteractive($scopes)
+    if ($LoginHint) { $builder = $builder.WithLoginHint($LoginHint) }
+    $cancel = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes($TimeoutMinutes))
+    try { $builder.ExecuteAsync($cancel.Token).GetAwaiter().GetResult() } finally { $cancel.Dispose() }
+}
+
+# A token for the Perception MCP server. A token still valid for five minutes is reused.
 function Get-PerceptionMcpToken {
     param([string]$Tenant = 'organizations', [string]$Client = $script:GraphCliClientId, [string]$LoginHint, [int]$TimeoutMinutes = 5)
     if ($script:McpAccessToken) { return $script:McpAccessToken }
     if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { return $script:McpToken.AccessToken }
-    Initialize-Msal
-    if (-not $script:McpApp) {
-        $script:McpApp = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($Client).WithAuthority("https://login.microsoftonline.com/$Tenant").WithRedirectUri('http://localhost').Build()
-    }
-    $scopes = [string[]]@($script:McpScope)
-    $result = $null
-    $account = @($script:McpApp.GetAccountsAsync().GetAwaiter().GetResult()) | Select-Object -First 1
-    if ($account) {
-        try { $result = $script:McpApp.AcquireTokenSilent($scopes, $account).ExecuteAsync().GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
-    }
-    if (-not $result) {
-        $builder = $script:McpApp.AcquireTokenInteractive($scopes)
-        if ($LoginHint) { $builder = $builder.WithLoginHint($LoginHint) }
-        $cancel = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes($TimeoutMinutes))
-        try { $result = $builder.ExecuteAsync($cancel.Token).GetAwaiter().GetResult() }
-        catch { throw (Get-McpSignInHelp "$($_.Exception.Message)") }
-        finally { $cancel.Dispose() }
-    }
+    try { $result = Get-DelegatedToken -Scope $script:McpScope -Tenant $Tenant -Client $Client -LoginHint $LoginHint -TimeoutMinutes $TimeoutMinutes }
+    catch { throw (Get-McpSignInHelp "$($_.Exception.Message)") }
     $script:McpToken = [pscustomobject]@{ AccessToken = $result.AccessToken; ExpiresOn = $result.ExpiresOn.UtcDateTime; Account = "$($result.Account.Username)" }
     $result.AccessToken
+}
+
+# ---------------------------------------------------------------------------------------------
+# Azure Resource Manager, for Run mode only: the subscriptions and user-assigned managed identities that the Azure playbooks take,
+# listed as the Defender portal lists them. Read-only: it only lists. The token comes from a browser sign-in of its own.
+# ---------------------------------------------------------------------------------------------
+$script:ArmBase = 'https://management.azure.com'
+$script:ArmScope = 'https://management.azure.com/user_impersonation'
+
+function Get-ArmToken {
+    param([string]$Tenant = 'organizations', [string]$LoginHint)
+    if ($script:ArmAccessToken) { return $script:ArmAccessToken }
+    if ($script:ArmToken -and $script:ArmToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { return $script:ArmToken.AccessToken }
+    try { $result = Get-DelegatedToken -Scope $script:ArmScope -Tenant $Tenant -LoginHint $LoginHint }
+    catch {
+        $first = "$($_.Exception.Message)".Split("`n")[0].Trim()
+        $hint = switch -Regex ($first) {
+            '(?i)cancel|timed out|timeout' { 'The Azure sign-in was not completed.' }
+            'AADSTS65001|AADSTS90094|(?i)admin' { 'Azure Resource Manager access has not been consented for Microsoft Graph Command Line Tools in this tenant.' }
+            default { 'The Azure sign-in failed.' }
+        }
+        throw "$hint (Original error: $first)"
+    }
+    $script:ArmToken = [pscustomobject]@{ AccessToken = $result.AccessToken; ExpiresOn = $result.ExpiresOn.UtcDateTime; Account = "$($result.Account.Username)" }
+    $result.AccessToken
+}
+
+function Get-ArmTokenInfo {
+    param([string]$Tenant, [string]$LoginHint)
+    $null = Get-ArmToken -Tenant $Tenant -LoginHint $LoginHint
+    $script:ArmToken
+}
+
+# Every item of an Azure Resource Manager list, following nextLink only within Azure Resource Manager, 20 pages at most.
+function Invoke-ArmList {
+    param([string]$Path)
+    $rows = [Collections.Generic.List[object]]::new()
+    $uri = "$script:ArmBase$Path"
+    for ($page = 0; $uri -and $page -lt 20; $page++) {
+        $r = Invoke-RestMethod -Method GET -Uri $uri -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -TimeoutSec 60
+        foreach ($v in @($r.value)) { if ($null -ne $v) { $rows.Add($v) } }
+        $next = "$($r.nextLink)"
+        $uri = if ($next.StartsWith("$script:ArmBase/", [StringComparison]::OrdinalIgnoreCase)) { $next } else { '' }
+    }
+    $rows.ToArray()
+}
+
+function Get-AzureChoices {
+    param([string]$Kind, [string]$Subscription)
+    if ($Kind -eq 'azureSubscriptionId') {
+        $choices = @(Invoke-ArmList '/subscriptions?api-version=2022-12-01' | Where-Object { "$($_.state)" -ne 'Disabled' } |
+                ForEach-Object { [pscustomobject]@{ Value = "$($_.subscriptionId)"; Label = "$($_.displayName) ($($_.subscriptionId))"; When = '' } } | Sort-Object Label)
+        return [pscustomobject]@{ Kind = $Kind; Choices = $choices; Note = $(if (-not $choices) { 'Your account sees no Azure subscription in this tenant.' } else { '' }) }
+    }
+    if ($Kind -ne 'azureIdentityId') { throw "Not an Azure input: $Kind" }
+    if ("$Subscription" -notmatch $script:GuidPattern) { throw 'Choose the Azure subscription first.' }
+    $choices = @(Invoke-ArmList "/subscriptions/$Subscription/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31" | ForEach-Object {
+            $group = if ("$($_.id)" -match '/resourceGroups/([^/]+)/') { $Matches[1] } else { '' }
+            [pscustomobject]@{ Value = "$($_.id)"; Label = $(if ($group) { "$($_.name) ($group)" } else { "$($_.name)" }); When = '' }
+        } | Sort-Object Label)
+    [pscustomobject]@{ Kind = $Kind; Choices = $choices; Note = $(if (-not $choices) { 'This subscription has no user-assigned managed identities.' } else { '' }) }
 }
 
 function Get-McpSignInHelp {
@@ -1453,7 +1519,16 @@ $script:RunInputKinds = [ordered]@{
     defenderAlertId              = 'Defender alert id'
     defenderTriageAlertId        = 'Alert to triage'
     defenderThreatIntelligenceId = 'Threat intelligence article id'
+    azureSubscriptionId          = 'Azure subscription'
+    azureIdentityId              = 'Managed identity'
     keyword                      = 'Keyword'
+}
+
+# Inputs that test a web application, named as people know them; playbooks that take them are started in the portal.
+$script:PortalInputKinds = [ordered]@{
+    target = 'a web application target'
+    targetExclusions = 'target exclusions'; authentication = 'sign-in details'; customHeader = 'request headers'; attackCategory = 'attack categories'
+    actionApproval = 'action approval'; codeAnalysis = 'code analysis'
 }
 
 function ConvertTo-RunPlaybookRow {
@@ -1465,8 +1540,9 @@ function ConvertTo-RunPlaybookRow {
         Description = "$($Definition.description)"
         Inputs      = if ($kinds) { (@($kinds | ForEach-Object { if ($script:RunInputKinds.Contains($_)) { $script:RunInputKinds[$_] } else { $_ } }) -join ', ') } else { 'None' }
         CanRun      = -not $blocked
-        Reason      = if ($blocked) { 'Takes {0}, so start it in the Defender portal' -f ($blocked -join ', ') } else { '' }
+        Reason      = if ($blocked) { 'It takes {0}, which the console does not start sessions with: start it in the Defender portal' -f ((@($blocked | ForEach-Object { if ($script:PortalInputKinds.Contains($_)) { $script:PortalInputKinds[$_] } else { $_ } }) | Select-Object -Unique) -join ' or ') } else { '' }
         Kinds       = $kinds
+        WebUrl      = if ("$($Definition.webUrl)" -match '^https://security\.microsoft\.com/') { "$($Definition.webUrl)" } else { 'https://security.microsoft.com/perception' }
         Id          = "$($Definition.id)"
         UniqueName  = "$($Definition.uniqueName)"
     }
@@ -1477,8 +1553,11 @@ function Get-RunPlaybooks {
 }
 
 # Why an input cannot be sent, or an empty string when it can.
+$script:GuidPattern = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+$script:ManagedIdentityPattern = '^/subscriptions/[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}/resourceGroups/[-\w.()]{1,90}/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[A-Za-z0-9][A-Za-z0-9_-]{2,127}$'
+
 function Test-RunInput {
-    param([object]$Playbook, [string]$Kind, [string]$Value)
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
     if (-not $Playbook) { return 'Choose a playbook.' }
     if (-not $Playbook.CanRun) { return "$($Playbook.Playbook) cannot be started from the console: $($Playbook.Reason)." }
     $v = "$Value".Trim()
@@ -1491,13 +1570,24 @@ function Test-RunInput {
         'defenderIncidentId' { if ($v -notmatch '^\d{1,12}$') { return 'An incident id is a number, as shown in the incident page address.' } }
         { $_ -in 'defenderAlertId', 'defenderTriageAlertId' } { if ($v -notmatch '^[A-Za-z0-9_\-]{6,100}$') { return 'An alert id holds letters, digits, dashes and underscores only.' } }
         'defenderThreatIntelligenceId' { if ($v -notmatch '^[A-Za-z0-9_\-]{6,100}$') { return 'An article id holds letters, digits, dashes and underscores only.' } }
+        'azureSubscriptionId' { if ($v -notmatch $script:GuidPattern) { return 'An Azure subscription is given by its id, a GUID.' } }
+        'azureIdentityId' {
+            if ($v -notmatch $script:ManagedIdentityPattern) { return 'A managed identity is given by its Azure resource id: /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>.' }
+            if (@($Playbook.Kinds) -contains 'azureSubscriptionId') {
+                $sub = "$Subscription".Trim()
+                if ($sub -notmatch $script:GuidPattern) { return 'Choose the Azure subscription.' }
+                if (-not $v.StartsWith("/subscriptions/$sub/", [StringComparison]::OrdinalIgnoreCase)) { return 'The managed identity is not in the chosen subscription.' }
+            }
+        }
     }
     ''
 }
 
+# A managed identity goes with the subscription it is in, as the Defender portal sends them, when the playbook takes both.
 function New-RunSessionBody {
-    param([object]$Playbook, [string]$Kind, [string]$Value)
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
     $inputs = [Collections.Generic.List[object]]::new()
+    if ($Kind -eq 'azureIdentityId' -and @($Playbook.Kinds) -contains 'azureSubscriptionId') { $inputs.Add(@{ kind = 'azureSubscriptionId'; value = "$Subscription".Trim() }) }
     if (@($Playbook.Kinds).Count) { $inputs.Add(@{ kind = $Kind; value = "$Value".Trim() }) }
     @{ 'playbookDefinition@odata.bind' = "$script:GraphBeta/security/agenticSecurity/playbookDefinitions/$($Playbook.Id)"; inputs = $inputs.ToArray() }
 }
@@ -1526,11 +1616,11 @@ function Get-RunInputChoices {
         if ($Kind -eq 'defenderIncidentId') {
             try {
                 foreach ($i in @(Get-GraphAll -Uri "$script:GraphV1/security/incidents?`$filter=createdDateTime ge $stamp&`$orderby=createdDateTime desc&`$top=100&`$select=id,displayName,severity,createdDateTime" -Max 300)) {
-                    & $add $i.id ('{0}: {1} ({2}, {3})' -f $i.id, $i.displayName, $i.severity, (& $day $i.createdDateTime)) (& $day $i.createdDateTime)
+                    & $add $i.id ('Incident {0}: {1} ({2}, {3})' -f $i.id, $i.displayName, $i.severity, (& $day $i.createdDateTime)) (& $day $i.createdDateTime)
                 }
             } catch {
                 foreach ($a in @($alerts | Where-Object { "$($_.incidentId)" })) {
-                    & $add $a.incidentId ('{0}: {1} ({2}, {3})' -f $a.incidentId, $a.title, $a.severity, (& $day $a.createdDateTime)) (& $day $a.createdDateTime)
+                    & $add $a.incidentId ('Incident {0}: {1} ({2}, {3})' -f $a.incidentId, $a.title, $a.severity, (& $day $a.createdDateTime)) (& $day $a.createdDateTime)
                 }
                 if (@($alerts).Count) { $notes.Add('Incidents are named after their latest alert, because the incident list needs SecurityIncident.Read.All.') }
             }
@@ -1564,10 +1654,10 @@ function Get-RunInputChoices {
 
 # Start a session as the signed-in user. Perception starts it in the background; the session records the user as its initiator.
 function Start-PerceptionSession {
-    param([object]$Playbook, [string]$Kind, [string]$Value)
-    $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
     if ($problem) { throw $problem }
-    $created = Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value)
+    $created = Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription)
     [pscustomobject]@{
         SessionId = "$($created.id)"
         Status    = (@("$($created.status)", "$($created.statusDetail)") | Where-Object { $_ }) -join ', '
@@ -2241,7 +2331,8 @@ function Get-GraphAccessToken {
 function Start-ConsoleWork {
     param([string]$Label, [string]$Command, [hashtable]$Arguments = @{}, [scriptblock]$OnDone, [object]$Context)
     $mcp = if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpToken.AccessToken } else { '' }
-    $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo; McpAccessToken = $mcp }
+    $arm = if ($script:ArmToken -and $script:ArmToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:ArmToken.AccessToken } else { '' }
+    $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo; McpAccessToken = $mcp; ArmAccessToken = $arm }
     $path = $script:ScriptPath
     $token = Get-GraphAccessToken
     $job = Start-ThreadJob -ScriptBlock {
@@ -2386,7 +2477,9 @@ STYLES
         </StackPanel>
         <DockPanel VerticalAlignment="Center" Margin="0,0,16,0">
           <TextBlock DockPanel.Dock="Left" Text="Perception Audit Console" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="16,4,0,0" TextTrimming="CharacterEllipsis"/>
+          <TextBlock DockPanel.Dock="Left" Text="Tenant" Foreground="#6B7280" VerticalAlignment="Center" Margin="20,2,8,0"/>
+          <ComboBox x:Name="TenantPick" DockPanel.Dock="Left" Width="280" Height="28" VerticalAlignment="Center" DisplayMemberPath="Label" ToolTip="The tenant this console works in. Choose another, or Add tenant..., to open the console for it."/>
+          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="12,4,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
         </DockPanel>
       </DockPanel>
     </Border>
@@ -2608,7 +2701,7 @@ STYLES
 
 $script:RunXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Run a playbook" Width="760" Height="600" MinWidth="560" MinHeight="420" WindowStartupLocation="CenterOwner"
+        Title="Run a playbook" Width="760" Height="740" MinWidth="560" MinHeight="560" WindowStartupLocation="CenterOwner"
         Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
@@ -2616,9 +2709,10 @@ STYLES
   <DockPanel Margin="20,16">
     <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <TextBlock Text="Run a playbook" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-      <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take Azure scopes or web application targets are started in the Defender portal."/>
+      <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take web application targets are started in the Defender portal. Azure subscriptions and managed identities are read from Azure Resource Manager after a browser sign-in."/>
     </StackPanel>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="RunPortal" Content="Open in Defender" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Opens Perception in the Defender portal, where this playbook can be started"/>
       <Button x:Name="RunStart" Content="Start session" Style="{StaticResource BtnAccent}" IsEnabled="False"/>
       <Button x:Name="RunClose" Content="Close" Style="{StaticResource Btn}" Margin="0"/>
     </StackPanel>
@@ -2626,12 +2720,41 @@ STYLES
       <TextBlock Text="Playbook" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
       <ComboBox x:Name="RunPlaybook" DisplayMemberPath="Playbook" Height="30"/>
       <TextBlock x:Name="RunDescription" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,6,0,12"/>
-      <TextBlock Text="Input" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
-      <ComboBox x:Name="RunKind" DisplayMemberPath="Name" Height="30"/>
-      <ComboBox x:Name="RunPick" DisplayMemberPath="Label" Height="30" Margin="0,8,0,0" ToolTip="Recent items of this kind; choosing one fills in its id below"/>
-      <TextBox x:Name="RunValue" Height="30" Margin="0,8,0,0" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
+      <TextBlock x:Name="RunSubscriptionLabel" Text="Azure subscription" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4" Visibility="Collapsed"/>
+      <ComboBox x:Name="RunSubscription" DisplayMemberPath="Label" Height="30" Margin="0,0,0,10" Visibility="Collapsed" ToolTip="The subscriptions your account sees in this tenant, from Azure Resource Manager"/>
+      <TextBlock x:Name="RunKindLabel" Text="Input type" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
+      <ComboBox x:Name="RunKind" DisplayMemberPath="Name" Height="30" ToolTip="What the session works on. A playbook that takes more than one kind, such as incidents or alerts, lists each here."/>
+      <TextBlock x:Name="RunPickLabel" Text="Recent items" FontWeight="SemiBold" Foreground="#374151" Margin="0,10,0,4"/>
+      <TextBox x:Name="RunSearch" Height="28" ToolTip="Type any part of the title, id, severity or date; every word must match"/>
+      <ListBox x:Name="RunPick" DisplayMemberPath="Label" Height="170" Margin="0,6,0,0" ToolTip="Recent items of this kind; choosing one fills in its id below"/>
+      <TextBlock x:Name="RunValueLabel" Text="Id" FontWeight="SemiBold" Foreground="#374151" Margin="0,10,0,4"/>
+      <TextBox x:Name="RunValue" Height="30" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
       <TextBlock x:Name="RunPickNote" Foreground="#6B7280" TextWrapping="Wrap" Margin="0,6,0,0"/>
       <TextBlock x:Name="RunNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,12,0,0"/>
+    </StackPanel>
+  </DockPanel>
+</Window>
+'@
+
+$script:TenantXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Add tenant" Width="520" Height="260" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <StackPanel DockPanel.Dock="Top">
+      <TextBlock Text="Add tenant" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+      <TextBlock Foreground="#6B7280" Margin="0,4,0,12" TextWrapping="Wrap" Text="The tenant id or one of its domains. The console opens again for that tenant, and you sign in with an account that has access there."/>
+    </StackPanel>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="TenantOpen" Content="Open" Style="{StaticResource BtnAccent}" IsDefault="True"/>
+      <Button x:Name="TenantCancel" Content="Cancel" Style="{StaticResource Btn}" Margin="0" IsCancel="True"/>
+    </StackPanel>
+    <StackPanel>
+      <TextBox x:Name="TenantInput" Height="30" ToolTip="For example contoso.onmicrosoft.com or the tenant GUID"/>
+      <TextBlock x:Name="TenantNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,8,0,0"/>
     </StackPanel>
   </DockPanel>
 </Window>
@@ -3148,12 +3271,91 @@ function Show-ToolCallWindow {
     }
 }
 
+# Recent items that match every word typed in the search box, in the title, id, severity or date.
+function Select-RunChoice {
+    param([object[]]$Choices, [string]$Text)
+    $words = @("$Text".Trim() -split '\s+' | Where-Object { $_ })
+    if (-not $words) { return @($Choices) }
+    @($Choices | Where-Object { $c = "$($_.Label) $($_.Value)"; -not @($words | Where-Object { $c.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -lt 0 }).Count })
+}
+
 function Show-RunChoices {
     param([hashtable]$Window, [object]$Result)
-    $Window.RunPick.ItemsSource = @($Result.Choices)
-    $Window.RunPick.IsEnabled = [bool]@($Result.Choices).Count
-    $count = if (@($Result.Choices).Count) { '{0} recent items: choose one, or type an id.' -f @($Result.Choices).Count } else { 'No recent items found: type the id.' }
+    $all = @($Result.Choices)
+    $shown = @(Select-RunChoice -Choices $all -Text $Window.RunSearch.Text)
+    $Window.RunPick.ItemsSource = $shown
+    $Window.RunPick.IsEnabled = $Window.RunSearch.IsEnabled = [bool]$all.Count
+    $count = if (-not $all.Count) { 'No recent items found: type the id.' }
+    elseif ($shown.Count -eq $all.Count) { '{0} recent items: search or choose one, or type an id.' -f $all.Count }
+    else { '{0} of {1} recent items match.' -f $shown.Count, $all.Count }
     $Window.RunPickNote.Text = ("$count $($Result.Note)").Trim()
+}
+
+# The list the window shows for the input chosen: per kind, and for managed identities per subscription too.
+function Get-RunChoiceKey {
+    param([hashtable]$Window)
+    $k = $Window.RunKind.SelectedItem
+    if (-not $k -or $k.Kind -eq 'keyword') { return '' }
+    if ($k.Kind -ne 'azureIdentityId') { return $k.Kind }
+    $sub = $Window.RunSubscription.SelectedItem
+    if ($sub) { "azureIdentityId|$($sub.Value)" } else { '' }
+}
+
+# What the window would send: the input kind and value, and the subscription for an Azure playbook.
+function Get-RunInputState {
+    param([hashtable]$Window)
+    $p = $Window.RunPlaybook.SelectedItem
+    $sub = if ($Window.RunSubscription.Visibility -eq 'Visible' -and $Window.RunSubscription.SelectedItem) { "$($Window.RunSubscription.SelectedItem.Value)" } else { '' }
+    $k = if ($Window.RunKind.Visibility -eq 'Visible' -and $Window.RunKind.SelectedItem) { $Window.RunKind.SelectedItem.Kind } else { '' }
+    if (-not $k -and $p -and @($p.Kinds) -contains 'azureSubscriptionId') { return @{ Kind = 'azureSubscriptionId'; Value = $sub; Subscription = $sub } }
+    @{ Kind = $k; Value = "$($Window.RunValue.Text)".Trim(); Subscription = $sub }
+}
+
+# Recent items, or Azure subscriptions and managed identities, read once per window in the background; shown when they are the
+# list the window needs.
+function Start-RunChoiceLoad {
+    param([hashtable]$Window, [string]$Kind, [string]$Subscription)
+    $key = if ($Kind -eq 'azureIdentityId') { "azureIdentityId|$Subscription" } else { $Kind }
+    if ($Window.Choices.ContainsKey($key) -or $Window.Loading.Contains($key)) { return }
+    [void]$Window.Loading.Add($key)
+    $azure = $Kind -like 'azure*'
+    $command = if ($azure) { 'Get-AzureChoices' } else { 'Get-RunInputChoices' }
+    $arguments = if ($azure) { @{ Kind = $Kind; Subscription = $Subscription } } else { @{ Kind = $Kind } }
+    Start-ConsoleWork -Label $(if ($azure) { "Azure $($script:RunInputKinds[$Kind].ToLowerInvariant())s" } else { "Recent $($script:RunInputKinds[$Kind])" }) -Command $command -Arguments $arguments -Context @{ Window = $Window; Key = $key; Kind = $Kind } -OnDone {
+        param($out, $err, $c)
+        $x = $c.Window
+        [void]$x.Loading.Remove($c.Key)
+        $r = if ($err) { [pscustomobject]@{ Kind = $c.Kind; Choices = @(); Note = "The list could not be read: $err" } } else { @($out)[0] }
+        $x.Choices[$c.Key] = $r
+        if ($c.Kind -eq 'azureSubscriptionId') { Show-RunSubscriptions $x $r; return }
+        if ((Get-RunChoiceKey $x) -eq $c.Key) { Show-RunChoices $x $r }
+    }
+}
+
+function Show-RunSubscriptions {
+    param([hashtable]$Window, [object]$Result)
+    $Window.RunSubscription.ItemsSource = @($Result.Choices)
+    $Window.RunSubscription.IsEnabled = [bool]@($Result.Choices).Count
+    if (@($Result.Choices).Count -eq 1) { $Window.RunSubscription.SelectedIndex = 0 }
+    $Window.RunPickNote.Text = if ($Result.Note) { $Result.Note } elseif (-not $Window.RunSubscription.SelectedItem) { 'Choose the Azure subscription.' } else { $Window.RunPickNote.Text }
+}
+
+# The Azure sign-in opens a browser page once per console; the subscriptions are then listed.
+function Start-RunAzureLoad {
+    param([hashtable]$Window)
+    if ($Window.Choices.ContainsKey('azureSubscriptionId')) { Show-RunSubscriptions $Window $Window.Choices['azureSubscriptionId']; return }
+    if ($script:ArmToken -and $script:ArmToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { Start-RunChoiceLoad -Window $Window -Kind 'azureSubscriptionId'; return }
+    if ($Window.Loading.Contains('azure sign-in')) { return }
+    [void]$Window.Loading.Add('azure sign-in')
+    $Window.RunPickNote.Text = 'Signing in to Azure to list your subscriptions: a browser page opens. Sign in there with the same account.'
+    Start-ConsoleWork -Label 'Azure sign-in' -Command 'Get-ArmTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $Window -OnDone {
+        param($out, $err, $x)
+        [void]$x.Loading.Remove('azure sign-in')
+        if ($err) { $x.RunPickNote.Text = "$err Close and open Run playbook... to try again."; return }
+        $script:ArmToken = @($out)[-1]
+        Write-ConsoleLog 'Run: signed in to Azure Resource Manager'
+        Start-RunChoiceLoad -Window $x -Kind 'azureSubscriptionId'
+    }
 }
 
 function Show-RunWindow {
@@ -3169,8 +3371,8 @@ function Show-RunWindow {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
         $p = $x.RunPlaybook.SelectedItem
-        $k = $x.RunKind.SelectedItem
-        $problem = Test-RunInput -Playbook $p -Kind $(if ($k) { $k.Kind } else { '' }) -Value $x.RunValue.Text
+        $in = Get-RunInputState $x
+        $problem = Test-RunInput -Playbook $p -Kind $in.Kind -Value $in.Value -Subscription $in.Subscription
         $x.RunStart.IsEnabled = -not $problem
         $x.RunNote.Text = $problem
     }
@@ -3179,55 +3381,87 @@ function Show-RunWindow {
         $x = [Windows.Window]::GetWindow($s).Tag
         $p = $x.RunPlaybook.SelectedItem
         if (-not $p) { return }
-        $x.RunDescription.Text = $(if ($p.CanRun) { $p.Description } else { "$($p.Description) $($p.Reason)." }).Trim()
-        $x.RunKind.ItemsSource = @($p.Kinds | Where-Object { $script:RunInputKinds.Contains($_) } | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = $script:RunInputKinds[$_] } })
+        $x.RunDescription.Text = "$($p.Description)".Trim()
+        # The subscription has a picker of its own; the other inputs are chosen under Input type.
+        $kinds = @($p.Kinds | Where-Object { $script:RunInputKinds.Contains($_) -and $_ -ne 'azureSubscriptionId' })
+        $x.RunKind.ItemsSource = @($kinds | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = $script:RunInputKinds[$_] } })
+        foreach ($kind in @($kinds | Where-Object { $_ -notin 'keyword', 'azureIdentityId' })) { Start-RunChoiceLoad -Window $x -Kind $kind }
+        # A value typed for the previous playbook never carries over, and a playbook with no input shows no input fields.
+        $x.RunValue.Text = ''
+        $azure = $p.CanRun -and @($p.Kinds) -contains 'azureSubscriptionId'
+        $takes = $p.CanRun -and [bool]$kinds.Count
+        $x.RunPortal.Visibility = if ($p.CanRun) { 'Collapsed' } else { 'Visible' }
+        foreach ($c in $x.RunKindLabel, $x.RunKind, $x.RunValueLabel, $x.RunValue) { $c.Visibility = if ($takes) { 'Visible' } else { 'Collapsed' } }
+        foreach ($c in $x.RunSubscriptionLabel, $x.RunSubscription) { $c.Visibility = if ($azure) { 'Visible' } else { 'Collapsed' } }
         $x.RunKind.SelectedIndex = 0
-        $x.RunKind.IsEnabled = $x.RunValue.IsEnabled = [bool]@($p.Kinds).Count
+        $x.RunKind.IsEnabled = $x.RunValue.IsEnabled = $takes
+        if ($azure) { Start-RunAzureLoad $x }
+        elseif (-not $takes -and $p.CanRun) { $x.RunPickNote.Text = 'This playbook takes no input.' }
     })
     $d['Choices'] = @{}
+    $d['Loading'] = [Collections.Generic.HashSet[string]]::new()
     $d.RunKind.Add_SelectionChanged({
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
         $k = $x.RunKind.SelectedItem
         $x.RunPick.ItemsSource = $null
         $x.RunPickNote.Text = ''
-        $x.RunPick.IsEnabled = $false
-        if (-not $k -or $k.Kind -eq 'keyword') { $x.RunPick.Visibility = 'Collapsed'; return }
-        $x.RunPick.Visibility = 'Visible'
-        if ($x.Choices.ContainsKey($k.Kind)) { Show-RunChoices $x $x.Choices[$k.Kind]; return }
-        $x.RunPickNote.Text = 'Loading recent items...'
-        Start-ConsoleWork -Label "Recent $($k.Name)" -Command 'Get-RunInputChoices' -Arguments @{ Kind = $k.Kind } -Context $x -OnDone {
-            param($out, $err, $x)
-            if ($err) { $x.RunPickNote.Text = "Recent items could not be read: $err. Type the id instead."; return }
-            $r = @($out)[0]
-            $x.Choices[$r.Kind] = $r
-            if ($x.RunKind.SelectedItem -and $x.RunKind.SelectedItem.Kind -eq $r.Kind) { Show-RunChoices $x $r }
+        $x.RunPick.IsEnabled = $x.RunSearch.IsEnabled = $false
+        $x.RunSearch.Text = ''
+        $x.RunPick.Visibility = $x.RunPickLabel.Visibility = $x.RunSearch.Visibility = if (-not $k -or $k.Kind -eq 'keyword') { 'Collapsed' } else { 'Visible' }
+        if (-not $k -or $k.Kind -eq 'keyword') { return }
+        $x.RunPickLabel.Text = if ($k.Kind -eq 'azureIdentityId') { 'Managed identities in this subscription' } else { "Recent items: $($k.Name -replace ' id$', '')s" }
+        $key = Get-RunChoiceKey $x
+        if (-not $key) { $x.RunPickNote.Text = 'Choose the Azure subscription first.'; return }
+        if ($x.Choices.ContainsKey($key)) { Show-RunChoices $x $x.Choices[$key]; return }
+        $x.RunPickNote.Text = 'Loading...'
+        Start-RunChoiceLoad -Window $x -Kind $k.Kind -Subscription $(if ($x.RunSubscription.SelectedItem) { "$($x.RunSubscription.SelectedItem.Value)" } else { '' })
+    })
+    $d.RunSubscription.Add_SelectionChanged({
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $k = $x.RunKind.SelectedItem
+        if ($k -and $k.Kind -eq 'azureIdentityId') {
+            $x.RunValue.Text = ''
+            $x.RunKind.SelectedIndex = -1
+            $x.RunKind.SelectedIndex = 0
         }
+    })
+    $d.RunSearch.Add_TextChanged({
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $key = Get-RunChoiceKey $x
+        if ($key -and $x.Choices.ContainsKey($key)) { Show-RunChoices $x $x.Choices[$key] }
     })
     $d.RunPick.Add_SelectionChanged({
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
         if ($x.RunPick.SelectedItem) { $x.RunValue.Text = $x.RunPick.SelectedItem.Value }
     })
-    foreach ($c in $d.RunPlaybook, $d.RunKind) { $c.Add_SelectionChanged($check) }
+    foreach ($c in $d.RunPlaybook, $d.RunKind, $d.RunSubscription) { $c.Add_SelectionChanged($check) }
     $d.RunValue.Add_TextChanged($check)
+    $d.RunPortal.Add_Click({ param($s) $p = [Windows.Window]::GetWindow($s).Tag.RunPlaybook.SelectedItem; if ($p) { Open-Url $p.WebUrl } })
     $d.RunClose.Add_Click({ param($s) [Windows.Window]::GetWindow($s).Close() })
     $d.RunStart.Add_Click({
         param($s)
         Invoke-ConsoleAction 'Run playbook' {
             $x = [Windows.Window]::GetWindow($s).Tag
             $p = $x.RunPlaybook.SelectedItem
-            $kind = if ($x.RunKind.SelectedItem) { $x.RunKind.SelectedItem.Kind } else { '' }
-            $value = "$($x.RunValue.Text)".Trim()
-            $problem = Test-RunInput -Playbook $p -Kind $kind -Value $value
+            $in = Get-RunInputState $x
+            $kind = $in.Kind; $value = $in.Value; $sub = $in.Subscription
+            $problem = Test-RunInput -Playbook $p -Kind $kind -Value $value -Subscription $sub
             if ($problem) { $x.RunNote.Text = $problem; return }
-            $what = if ($kind) { "$($script:RunInputKinds[$kind]): $value" } else { 'No input' }
-            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what`nAs: $($script:ContextInfo.Account)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
+            $lines = @()
+            if ($sub) { $lines += "Azure subscription: $($x.RunSubscription.SelectedItem.Label)" }
+            if ($kind -eq 'azureIdentityId') { $lines += "Managed identity: $(if ($x.RunPick.SelectedItem -and $x.RunPick.SelectedItem.Value -eq $value) { $x.RunPick.SelectedItem.Label } else { $value })" }
+            elseif ($kind -and $kind -ne 'azureSubscriptionId') { $lines += "$($script:RunInputKinds[$kind]): $value" }
+            $what = if ($lines) { $lines -join "`n" } else { 'No input' }
+            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
             if ([Windows.MessageBox]::Show($text, 'Run a playbook', 'YesNo', 'Question', 'No') -ne 'Yes') { $x.RunNote.Text = 'Not started.'; return }
             $x.RunStart.IsEnabled = $false
             $x.RunNote.Text = 'Starting the session...'
             Write-ConsoleLog "Run: starting a session from playbook $($p.UniqueName)"
-            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value } -Context $x -OnDone {
+            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub } -Context $x -OnDone {
                 param($out, $err, $x)
                 if ($err) { $x.RunNote.Text = "The session was not started: $err"; $x.RunStart.IsEnabled = $true; Write-ConsoleLog "Run: refused: $err"; return }
                 $r = @($out)[0]
@@ -3325,6 +3559,138 @@ function Show-SessionWindow {
     }
 }
 
+# ---------------------------------------------------------------------------------------------
+# Tenants. The console works in one tenant at a time. Switching opens it again for the tenant chosen and closes this window, so
+# nothing from one tenant is ever shown beside another's and no work in progress carries over. Sign-ins are kept per tenant
+# (Select-SavedSignInForTenant), so a tenant signed in to before opens without asking again. tenants.json in the console's data
+# folder holds each tenant's id, name, default domain, account and when it was last used; never a token.
+# ---------------------------------------------------------------------------------------------
+function Get-TenantListPath { Join-Path $script:DataRoot 'tenants.json' }
+
+function ConvertTo-TenantItem {
+    param([object]$Tenant)
+    $id = "$($Tenant.TenantId)".ToLowerInvariant()
+    $name = "$($Tenant.Name)"; $domain = "$($Tenant.Domain)"
+    $label = if ($name -and $domain) { "$name ($domain)" } elseif ($name) { $name } elseif ($domain) { $domain } else { $id }
+    [pscustomobject]@{ Kind = 'tenant'; TenantId = $id; Label = $label; Name = $name; Domain = $domain; Account = "$($Tenant.Account)"; LastUsedUtc = "$($Tenant.LastUsedUtc)" }
+}
+
+function Read-SavedTenantList {
+    $path = Get-TenantListPath
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    try { @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json | Where-Object { "$($_.TenantId)" -match '^[0-9a-fA-F-]{36}$' }) } catch { Write-Verbose $_.Exception.Message; @() }
+}
+
+# The tenants named in tenants.json, and those with a sign-in kept on this computer.
+function Get-KnownTenants {
+    $list = [ordered]@{}
+    foreach ($t in Read-SavedTenantList) { $list["$($t.TenantId)".ToLowerInvariant()] = $t }
+    $folder = Split-Path -Parent $script:SavedSignInPath
+    if (Test-Path -LiteralPath $folder) {
+        foreach ($f in Get-ChildItem -LiteralPath $folder -Filter 'mg.authrecord*.json' -File) {
+            try { $r = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json } catch { continue }
+            $id = "$($r.tenantId)".ToLowerInvariant()
+            if ($id -notmatch '^[0-9a-f-]{36}$' -or $list.Contains($id)) { continue }
+            $list[$id] = [pscustomobject]@{ TenantId = $id; Name = ''; Domain = ''; Account = "$($r.username)"; LastUsedUtc = '' }
+        }
+    }
+    @($list.Values | ForEach-Object { ConvertTo-TenantItem $_ } | Sort-Object Label)
+}
+
+function Save-KnownTenant {
+    param([string]$TenantId, [string]$Name, [string]$Domain, [string]$Account)
+    $id = $TenantId.ToLowerInvariant()
+    if ($id -notmatch '^[0-9a-f-]{36}$') { return }
+    $clean = { param($v) (("$v" -replace '[\x00-\x1F]', '').Trim()) | ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 200) } else { $_ } } }
+    $all = @(Read-SavedTenantList)
+    $old = @($all | Where-Object { "$($_.TenantId)".ToLowerInvariant() -eq $id })[0]
+    if (-not $Name -and $old) { $Name = "$($old.Name)" }
+    if (-not $Domain -and $old) { $Domain = "$($old.Domain)" }
+    $rows = @($all | Where-Object { "$($_.TenantId)".ToLowerInvariant() -ne $id })
+    $rows += [pscustomobject]@{ TenantId = $id; Name = (& $clean $Name); Domain = (& $clean $Domain); Account = (& $clean $Account); LastUsedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $null = New-Item -ItemType Directory -Force -Path $script:DataRoot
+    ConvertTo-Json -InputObject @($rows) -Depth 3 | Set-Content -LiteralPath (Get-TenantListPath) -Encoding utf8
+}
+
+# A tenant typed in Add tenant: its GUID or one of its domains.
+function Test-TenantInput {
+    param([string]$Value)
+    $v = "$Value".Trim()
+    if (-not $v) { return 'Enter the tenant id or one of its domains, such as contoso.onmicrosoft.com.' }
+    $guid = [guid]::Empty
+    if ([guid]::TryParse($v, [ref]$guid) -and $v -match '^[0-9a-fA-F-]{36}$') { return '' }
+    if ($v.Length -le 253 -and $v -match '^[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))+$') { return '' }
+    'That is not a tenant id (a GUID) or a domain, such as contoso.onmicrosoft.com.'
+}
+
+# The command that opens the console again for another tenant: Start-Console.cmd where it is, so a failed sign-in stays on screen.
+function Get-SwitchCommand {
+    param([string]$Tenant, [switch]$AllowRun, [switch]$DeviceCode, [string]$ScriptPath = $script:ScriptPath)
+    if (Test-TenantInput $Tenant) { throw "Not a tenant: $Tenant" }
+    $flags = @('-TenantId', $Tenant.Trim())
+    if ($AllowRun) { $flags += '-AllowRun' }
+    if ($DeviceCode) { $flags += '-DeviceCode' }
+    $launcher = Join-Path (Split-Path -Parent $ScriptPath) 'Start-Console.cmd'
+    if (Test-Path -LiteralPath $launcher) { return [pscustomobject]@{ FilePath = $launcher; ArgumentList = ($flags -join ' ') } }
+    [pscustomobject]@{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = ((@('-NoProfile', '-STA', '-File', "`"$ScriptPath`"", '-Gui') + $flags) -join ' ') }
+}
+
+function Get-TenantInfo {
+    $org = @((Invoke-Graph -Uri "$script:GraphV1/organization?`$select=id,displayName,verifiedDomains").value)[0]
+    $domain = @($org.verifiedDomains | Where-Object isDefault)[0]
+    [pscustomobject]@{ TenantId = "$($org.id)"; Name = "$($org.displayName)"; Domain = if ($domain) { "$($domain.name)" } else { '' } }
+}
+
+function Set-ConsoleTitle {
+    $title = "Perception Audit Console - $($script:TenantLabel)"
+    if ($AllowRun) { $title += ' - Run mode' }
+    $script:Ui.Window.Title = $title
+}
+
+function Update-TenantPicker {
+    $script:TenantPickerBusy = $true
+    try {
+        $current = "$($script:ContextInfo.TenantId)".ToLowerInvariant()
+        $items = @(Get-KnownTenants | Where-Object TenantId -NE $current)
+        $mine = [pscustomobject]@{ Kind = 'tenant'; TenantId = $current; Label = $script:TenantLabel; Account = $script:ContextInfo.Account }
+        $script:Ui.TenantPick.ItemsSource = @($mine) + $items + @([pscustomobject]@{ Kind = 'add'; TenantId = ''; Label = 'Add tenant...'; Account = '' })
+        $script:Ui.TenantPick.SelectedIndex = 0
+    } finally { $script:TenantPickerBusy = $false }
+}
+
+function Show-AddTenantWindow {
+    $win = New-ConsoleWindow $script:TenantXaml
+    $x = Get-NamedElements -Window $win -Xaml $script:TenantXaml
+    $win.Owner = $script:Ui.Window
+    $win.Tag = $x
+    $x.TenantOpen.Add_Click({
+            param($s)
+            $w = [Windows.Window]::GetWindow($s); $t = $w.Tag
+            $problem = Test-TenantInput $t.TenantInput.Text
+            if ($problem) { $t.TenantNote.Text = $problem; return }
+            $w.DialogResult = $true
+        })
+    $x.TenantCancel.Add_Click({ param($s) [Windows.Window]::GetWindow($s).DialogResult = $false })
+    $null = $x.TenantInput.Focus()
+    if ($win.ShowDialog()) { "$($x.TenantInput.Text)".Trim() } else { '' }
+}
+
+function Select-ConsoleTenant {
+    param([object]$Item)
+    if (-not $Item -or $Item.TenantId -eq "$($script:ContextInfo.TenantId)".ToLowerInvariant()) { return }
+    $target = if ($Item.Kind -eq 'add') { Show-AddTenantWindow } else { $Item.TenantId }
+    if (-not $target) { Update-TenantPicker; return }
+    $name = if ($Item.Kind -eq 'add') { $target } else { $Item.Label }
+    $running = @($script:Work | Where-Object { $_.Job.State -eq 'Running' })
+    $text = "Open the console for ${name}?`n`nThis window closes and the console opens again for that tenant. Sign in there if asked; a tenant signed in to before opens without asking."
+    if ($running) { $text += "`n`nThe work in progress here is stopped: $(@($running | ForEach-Object Label) -join ', ')." }
+    if ([Windows.MessageBox]::Show($text, 'Switch tenant', 'YesNo', 'Question', 'No') -ne 'Yes') { Update-TenantPicker; return }
+    $command = Get-SwitchCommand -Tenant $target -AllowRun:$AllowRun -DeviceCode:$DeviceCode
+    Write-ConsoleLog "Tenant: switching to $target"
+    Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList
+    $script:Ui.Window.Close()
+}
+
 function Show-Console {
     param([object]$Context)
     if (-not $IsWindows) { throw 'The console needs Windows. Use -Collect or -Session on other systems.' }
@@ -3339,8 +3705,13 @@ function Show-Console {
     $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml
     $script:Ui['Window'] = $win
     Enable-GridSorting $script:Ui
-    $script:Ui.Account.Text = "$($Context.Account), tenant $($Context.TenantId)"
-    $script:Ui.Account.ToolTip = $script:Ui.Account.Text
+    $script:Ui.Account.Text = "$($Context.Account)"
+    $script:Ui.Account.ToolTip = "$($Context.Account), tenant $($Context.TenantId)"
+    $known = @(Get-KnownTenants | Where-Object TenantId -EQ "$($Context.TenantId)".ToLowerInvariant())
+    $script:TenantLabel = if ($known) { $known[0].Label } else { "$($Context.TenantId)" }
+    Set-ConsoleTitle
+    Update-TenantPicker
+    $script:Ui.TenantPick.Add_SelectionChanged({ if (-not $script:TenantPickerBusy -and $script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Switch tenant' { Select-ConsoleTenant $script:Ui.TenantPick.SelectedItem } } })
     $script:Ui.NotCollected.ItemsSource = @($script:NotCollected | ForEach-Object { "- $_" })
 
     $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
@@ -3380,7 +3751,6 @@ function Show-Console {
     if ($AllowRun) {
         $script:Ui.PlaybookRun.Visibility = 'Visible'
         $script:Ui.PlaybookRun.Add_Click({ Invoke-ConsoleAction 'Run playbook' { Show-RunWindow } })
-        $win.Title = 'Perception Audit Console - Run mode'
         Write-ConsoleLog 'Run mode is on'
     }
     $script:Ui.SessionPlaybooks.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
@@ -3394,7 +3764,19 @@ function Show-Console {
     $timer.Interval = [TimeSpan]::FromMilliseconds(400)
     $timer.Add_Tick({ Update-ConsoleWork })
     $timer.Start()
-    $win.Add_Loaded({ Start-ConsoleRefresh; Start-CoverageCheck })
+    $win.Add_Loaded({
+            # First, so the tenant's name does not wait behind the hunting queries.
+            Start-ConsoleWork -Label 'tenant name' -Command 'Get-TenantInfo' -OnDone {
+                param($out, $err)
+                $info = @($out)[0]
+                if ($err -or -not $info -or $info.TenantId -ne $script:ContextInfo.TenantId) { Save-KnownTenant -TenantId $script:ContextInfo.TenantId -Account $script:ContextInfo.Account; return }
+                Save-KnownTenant -TenantId $info.TenantId -Name $info.Name -Domain $info.Domain -Account $script:ContextInfo.Account
+                $script:TenantLabel = (ConvertTo-TenantItem $info).Label
+                Set-ConsoleTitle
+                Update-TenantPicker
+            }
+            Start-ConsoleRefresh; Start-CoverageCheck
+        })
     $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { Stop-Job -Job $w.Job -ErrorAction SilentlyContinue; Remove-Job -Job $w.Job -Force -ErrorAction SilentlyContinue } })
     if ($script:UpdateAvailable) { Set-ConsoleStatus "This copy is not the latest version. Get the latest: $script:LatestPage" }
     $null = $win.ShowDialog()
