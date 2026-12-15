@@ -12,6 +12,7 @@ The tool is read-only by default: it changes nothing in the tenant. The one exce
 - [Quick start](#quick-start)
 - [Permissions](#permissions)
 - [Run mode](#run-mode)
+- [Several tenants](#several-tenants)
 - [The evidence pack](#the-evidence-pack)
 - [Consumption and cost](#consumption-and-cost)
 - [How it works](#how-it-works)
@@ -113,6 +114,38 @@ Without `-AllowRun` the console stays read-only and has no way to start anything
 - To end a session, stop it in Perception. The console does not stop sessions, and a stop cannot be undone.
 
 `-Collect`, `-Session` and the session transcript never start or stop anything, in any mode.
+
+## Several tenants
+
+Perception works inside one tenant, and so does each evidence pack. For an organisation that runs several tenants, `tools/Invoke-MultiTenantCollect.ps1` collects from each tenant in turn and merges the packs into one view:
+
+```powershell
+.\tools\Invoke-MultiTenantCollect.ps1 -TenantList .\tenants.csv -Days 7
+```
+
+`tenants.csv` has a `TenantId` column (domain or GUID) and an optional `Name` column for the label in the merged files; lines whose TenantId starts with `#` are skipped. `-TenantId a.onmicrosoft.com, b.onmicrosoft.com` works too.
+
+- Each tenant runs the console's `-Collect` with its own sign-in, which is saved per tenant and reused next time. Sign in when the tenant's name appears; add `-DeviceCode` where no window can be shown.
+- The account needs the same roles and consent in every tenant as for a single collection: a guest (B2B) account in each tenant, or delegated admin (GDAP) roles for a partner.
+- A tenant that fails does not stop the others. It is listed with the reason, and the script ends with exit code 1.
+- The run is read-only in every tenant.
+
+The output folder holds `packs/<tenant>/`, each tenant's pack unchanged, and `merged/`:
+
+| File | Content |
+|---|---|
+| `tenants.csv` | One row per tenant: account, collection time, days, sources ok, failed and skipped, sessions, agents, whether every file still matches its pack's SHA-256, and any error |
+| `tenant-sources.csv` | Every tenant's `_summary.csv`, with the tenant |
+| `<source>.csv` | Each source from every tenant in one file, with `Tenant` and `TenantId` as the first columns |
+| `manifest.json` | The tenants, the SHA-256 of each pack's manifest, and the SHA-256 of every merged file |
+
+Where each tenant's own team collects its pack, merge the packs centrally without signing in anywhere:
+
+```powershell
+.\tools\Invoke-MultiTenantCollect.ps1 -Pack .\contoso.zip, .\fabrikam -TenantList .\tenants.csv
+```
+
+`-Pack` takes pack folders or zip files; `-TenantList` is optional there and names each pack by the tenant GUID in its manifest. Add `-Zip` to zip the merged folder, and `-OutDir` to choose where it is written. Run mode stays per tenant: start the console with `-TenantId` for the tenant you want to run playbooks in.
 
 ## The evidence pack
 
