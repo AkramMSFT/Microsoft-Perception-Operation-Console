@@ -3,7 +3,8 @@
   Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack.
 
 .DESCRIPTION
-  Read-only. Reads, through Microsoft Graph:
+  Read-only, except the console's opt-in Run mode (-AllowRun), which can start a session from a playbook with
+  POST /beta/security/agenticSecurity/sessions. Reads, through Microsoft Graph:
     POST /v1.0/security/runHuntingQuery                    the Perception queries in ./queries (Agent 365 observability, tool runs,
                                                            Graph requests, sign-ins, setup, policy and Intune changes)
     GET  /beta/security/agenticSecurity/sessions...        sessions, their inputs, agent runs and outputs (beta, delegated)
@@ -125,6 +126,9 @@ param(
     [Parameter(ParameterSetName = 'Session')]
     [switch]$Zip,
 
+    [Parameter(ParameterSetName = 'Gui')]
+    [switch]$AllowRun,
+
     [string]$TenantId,
     [string]$ClientId,
     [switch]$DeviceCode
@@ -193,12 +197,13 @@ $script:NotCollected = @(
 $script:SavedSignInPath = Join-Path $HOME '.mg/mg.authrecord.json'
 
 function Get-RequiredScope {
-    param([string]$Mode, [string[]]$Skip, [switch]$IncludeAudit)
-    if ($Mode -eq 'SignIn') { return @('ThreatHunting.Read.All', 'Perception.Read.All', 'Application.Read.All', 'User.Read.All', 'AuditLog.Read.All', 'AuditLogsQuery.Read.All') }
+    param([string]$Mode, [string[]]$Skip, [switch]$IncludeAudit, [switch]$AllowRun)
+    $run = if ($AllowRun) { @($script:RunScope, $script:ThreatIntelScope) } else { @() }
+    if ($Mode -eq 'SignIn') { return @('ThreatHunting.Read.All', 'Perception.Read.All', 'Application.Read.All', 'User.Read.All', 'AuditLog.Read.All', 'AuditLogsQuery.Read.All') + $run }
     $scopes = @('ThreatHunting.Read.All')
     # The console asks only for hunting, which every page needs; the token also carries whatever else has been consented, and the
-    # Coverage page shows which sources that opens.
-    if ($Mode -eq 'Gui') { return $scopes }
+    # Coverage page shows which sources that opens. Run mode also asks for the permission that starts sessions.
+    if ($Mode -eq 'Gui') { return $scopes + $run }
     if ($Mode -eq 'Session') { return $(if ($Skip -contains 'Sessions') { $scopes } else { $scopes + 'Perception.Read.All' }) }
     if ($Skip -notcontains 'Sessions') { $scopes += 'Perception.Read.All' }
     if ($Skip -notcontains 'Identities') { $scopes += 'Application.Read.All', 'User.Read.All' }
@@ -209,7 +214,9 @@ function Get-RequiredScope {
 
 # Permissions a run can do without. When an administrator has not consented to one, sign-in is retried without it and the
 # sources that need it are skipped with the reason, instead of the whole run failing.
-$script:OptionalScopes = @('Perception.Read.All', 'AuditLogsQuery.Read.All')
+$script:RunScope = 'Perception.Manage.All'
+$script:ThreatIntelScope = 'ThreatIntelligence.Read.All'
+$script:OptionalScopes = @('Perception.Read.All', 'AuditLogsQuery.Read.All', $script:RunScope, $script:ThreatIntelScope)
 $script:MissingScopes = @()
 
 function Test-ConsentRefusal {
@@ -1435,6 +1442,139 @@ function Get-PlaybookData {
     [pscustomobject]@{ Playbooks = $playbooks; Sessions = @($sessions) }
 }
 
+# ---------------------------------------------------------------------------------------------
+# Run mode. The console changes nothing unless it is started with -AllowRun. Then the Playbooks page can start a session from a
+# playbook through the Perception API in Microsoft Graph, which logs every call with the person who made it. Only playbooks whose
+# inputs are all incidents, alerts, threat intelligence articles or keywords can be started here; playbooks that take Azure scopes
+# or web application targets assess or change the environment and are started in the Defender portal.
+# ---------------------------------------------------------------------------------------------
+$script:RunInputKinds = [ordered]@{
+    defenderIncidentId           = 'Defender incident id'
+    defenderAlertId              = 'Defender alert id'
+    defenderTriageAlertId        = 'Alert to triage'
+    defenderThreatIntelligenceId = 'Threat intelligence article id'
+    keyword                      = 'Keyword'
+}
+
+function ConvertTo-RunPlaybookRow {
+    param([object]$Definition)
+    $kinds = @($Definition.acceptedInputTypes | ForEach-Object { "$_" } | Where-Object { $_ })
+    $blocked = @($kinds | Where-Object { -not $script:RunInputKinds.Contains($_) })
+    [pscustomobject][ordered]@{
+        Playbook    = "$($Definition.displayName)"
+        Description = "$($Definition.description)"
+        Inputs      = if ($kinds) { (@($kinds | ForEach-Object { if ($script:RunInputKinds.Contains($_)) { $script:RunInputKinds[$_] } else { $_ } }) -join ', ') } else { 'None' }
+        CanRun      = -not $blocked
+        Reason      = if ($blocked) { 'Takes {0}, so start it in the Defender portal' -f ($blocked -join ', ') } else { '' }
+        Kinds       = $kinds
+        Id          = "$($Definition.id)"
+        UniqueName  = "$($Definition.uniqueName)"
+    }
+}
+
+function Get-RunPlaybooks {
+    @(Get-GraphAll -Uri "$script:GraphBeta/security/agenticSecurity/playbookDefinitions" | ForEach-Object { ConvertTo-RunPlaybookRow $_ } | Sort-Object Playbook)
+}
+
+# Why an input cannot be sent, or an empty string when it can.
+function Test-RunInput {
+    param([object]$Playbook, [string]$Kind, [string]$Value)
+    if (-not $Playbook) { return 'Choose a playbook.' }
+    if (-not $Playbook.CanRun) { return "$($Playbook.Playbook) cannot be started from the console: $($Playbook.Reason)." }
+    $v = "$Value".Trim()
+    if (-not @($Playbook.Kinds).Count) { return $(if ($v) { "$($Playbook.Playbook) takes no input; leave the value empty." } else { '' }) }
+    if (@($Playbook.Kinds) -notcontains $Kind) { return "$($Playbook.Playbook) does not take $Kind." }
+    if (-not $v) { return "Enter the $($script:RunInputKinds[$Kind].ToLowerInvariant())." }
+    if ($v.Length -gt 400) { return 'The value is longer than 400 characters.' }
+    if ($v -match '[\x00-\x1F]') { return 'The value contains a control character.' }
+    switch ($Kind) {
+        'defenderIncidentId' { if ($v -notmatch '^\d{1,12}$') { return 'An incident id is a number, as shown in the incident page address.' } }
+        { $_ -in 'defenderAlertId', 'defenderTriageAlertId' } { if ($v -notmatch '^[A-Za-z0-9_\-]{6,100}$') { return 'An alert id holds letters, digits, dashes and underscores only.' } }
+        'defenderThreatIntelligenceId' { if ($v -notmatch '^[A-Za-z0-9_\-]{6,100}$') { return 'An article id holds letters, digits, dashes and underscores only.' } }
+    }
+    ''
+}
+
+function New-RunSessionBody {
+    param([object]$Playbook, [string]$Kind, [string]$Value)
+    $inputs = [Collections.Generic.List[object]]::new()
+    if (@($Playbook.Kinds).Count) { $inputs.Add(@{ kind = $Kind; value = "$Value".Trim() }) }
+    @{ 'playbookDefinition@odata.bind' = "$script:GraphBeta/security/agenticSecurity/playbookDefinitions/$($Playbook.Id)"; inputs = $inputs.ToArray() }
+}
+
+# Recent values to choose from for one input kind, newest first, each with a readable label. Alerts and incidents come from
+# Microsoft Graph, or from Advanced Hunting when Graph refuses; articles from Defender Threat Intelligence where it is licensed.
+# Every kind also offers the values used in recent sessions. A source that cannot be read is named in Note.
+function Get-RunInputChoices {
+    param([string]$Kind, [int]$Days = 30)
+    $since = (Get-Date).ToUniversalTime().AddDays(-$Days)
+    $stamp = $since.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $choices = [Collections.Generic.List[object]]::new()
+    $notes = [Collections.Generic.List[string]]::new()
+    $add = { param($Value, $Label, $When) if ("$Value" -and -not @($choices | Where-Object Value -eq "$Value").Count) { $choices.Add([pscustomobject]@{ Value = "$Value"; Label = "$Label"; When = "$When" }) } }
+    $day = { param($d) if ($d) { (ConvertTo-UtcText $d).Substring(0, 10) } else { '' } }
+    if ($Kind -in 'defenderAlertId', 'defenderTriageAlertId', 'defenderIncidentId') {
+        $alerts = @()
+        try { $alerts = @(Get-GraphAll -Uri "$script:GraphV1/security/alerts_v2?`$filter=createdDateTime ge $stamp&`$orderby=createdDateTime desc&`$top=100&`$select=id,title,severity,createdDateTime,incidentId" -Max 300) }
+        catch {
+            $notes.Add('Microsoft Graph did not return alerts, so they come from Advanced Hunting.')
+            try {
+                $q = "AlertInfo | where Timestamp > ago({0}d) | summarize arg_max(Timestamp, Title, Severity) by AlertId | top 300 by Timestamp desc" -f $Days
+                $alerts = @(Invoke-HuntingQuery -Text $q | ForEach-Object { [pscustomobject]@{ id = $_.AlertId; title = $_.Title; severity = $_.Severity; createdDateTime = $_.Timestamp; incidentId = '' } })
+            } catch { $notes.Add("Alerts could not be read: $($_.Exception.Message)") }
+        }
+        if ($Kind -eq 'defenderIncidentId') {
+            try {
+                foreach ($i in @(Get-GraphAll -Uri "$script:GraphV1/security/incidents?`$filter=createdDateTime ge $stamp&`$orderby=createdDateTime desc&`$top=100&`$select=id,displayName,severity,createdDateTime" -Max 300)) {
+                    & $add $i.id ('{0}: {1} ({2}, {3})' -f $i.id, $i.displayName, $i.severity, (& $day $i.createdDateTime)) (& $day $i.createdDateTime)
+                }
+            } catch {
+                foreach ($a in @($alerts | Where-Object { "$($_.incidentId)" })) {
+                    & $add $a.incidentId ('{0}: {1} ({2}, {3})' -f $a.incidentId, $a.title, $a.severity, (& $day $a.createdDateTime)) (& $day $a.createdDateTime)
+                }
+                if (@($alerts).Count) { $notes.Add('Incidents are named after their latest alert, because the incident list needs SecurityIncident.Read.All.') }
+            }
+        } else {
+            foreach ($a in $alerts) { & $add $a.id ('{0} ({1}, {2})' -f $a.title, $a.severity, (& $day $a.createdDateTime)) (& $day $a.createdDateTime) }
+        }
+    }
+    if ($Kind -eq 'defenderThreatIntelligenceId') {
+        try {
+            foreach ($a in @(Get-GraphAll -Uri "$script:GraphV1/security/threatIntelligence/articles?`$orderby=createdDateTime desc&`$top=100&`$select=id,title,createdDateTime" -Max 200)) {
+                & $add $a.id ('{0} ({1})' -f $a.title, (& $day $a.createdDateTime)) (& $day $a.createdDateTime)
+            }
+        } catch {
+            $why = if ($script:MissingScopes -contains $script:ThreatIntelScope) { "the $($script:ThreatIntelScope) permission, which an administrator consents to once" } else { "a Defender XDR licence and at least Security Reader ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }
+            $notes.Add("Microsoft threat intelligence articles need $why, so only articles used in recent sessions are listed; any other article id can be typed.")
+        }
+    }
+    try {
+        # The sessions API refuses a filter that starts exactly 30 days back, and reads best in windows of a few days.
+        for ($start = (Get-Date).ToUniversalTime().AddDays(-[Math]::Min($Days, 28)); $start -lt (Get-Date).ToUniversalTime(); $start = $start.AddDays(7)) {
+            $f = "createdDateTime ge {0:yyyy-MM-ddTHH:mm:ssZ} and createdDateTime le {1:yyyy-MM-ddTHH:mm:ssZ}" -f $start, $start.AddDays(7)
+            foreach ($sess in @(Get-GraphAll -Uri "$script:GraphBeta/security/agenticSecurity/sessions?`$filter=$f&`$expand=inputs&`$top=100" -Max 500)) {
+                foreach ($i in @($sess.inputs | Where-Object { "$($_.kind)" -eq $Kind })) {
+                    & $add $i.value ('{0} (used in a session, {1})' -f $(if ($i.displayName) { $i.displayName } else { $i.value }), (& $day $sess.createdDateTime)) (& $day $sess.createdDateTime)
+                }
+            }
+        }
+    } catch { $notes.Add("Recent sessions could not be read: $($_.Exception.Message)") }
+    [pscustomobject]@{ Kind = $Kind; Choices = @($choices | Sort-Object When -Descending); Note = ($notes -join ' ') }
+}
+
+# Start a session as the signed-in user. Perception starts it in the background; the session records the user as its initiator.
+function Start-PerceptionSession {
+    param([object]$Playbook, [string]$Kind, [string]$Value)
+    $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value
+    if ($problem) { throw $problem }
+    $created = Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value)
+    [pscustomobject]@{
+        SessionId = "$($created.id)"
+        Status    = (@("$($created.status)", "$($created.statusDetail)") | Where-Object { $_ }) -join ', '
+        Link      = "https://security.microsoft.com/perception/session/$($created.id)"
+    }
+}
+
 # Session rows from the observability records with the playbook, start method, status and inputs added where the MCP server
 # returned the session.
 function Merge-SessionPlaybook {
@@ -1929,6 +2069,7 @@ function Get-PermissionRows {
         'AuditLog.Read.All'       = 'Entra sign-ins and directory audits for each agent'
         'AuditLogsQuery.Read.All' = 'Purview audit search (also needs an audit role)'
     }
+    if ($AllowRun) { $uses[$script:RunScope] = 'Run mode: start sessions from playbooks'; $uses[$script:ThreatIntelScope] = 'Run mode: list threat intelligence articles to choose from' }
     foreach ($k in $uses.Keys) {
         [pscustomobject][ordered]@{ Area = 'Permission'; Check = $k; Status = $(if ($Granted -contains $k) { 'Available' } else { 'Not consented' }); Detail = $uses[$k] }
     }
@@ -2317,6 +2458,7 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every Perception playbook with the agents it runs and the inputs it takes, and how many sessions in the period ran it, started by a person or automatically. Read from the Perception MCP server with its read tools only, after a sign-in in the browser; no hunting or audit record names the playbook."/>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="PlaybookRun" Content="Run playbook..." Style="{StaticResource BtnAccent}" Visibility="Collapsed"/>
             <Button x:Name="PlaybookLoad" Content="Load playbooks" Style="{StaticResource Btn}"/>
             <Button x:Name="PlaybookSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
             <Button x:Name="PlaybookOpen" Content="Open in Defender" Style="{StaticResource Btn}"/>
@@ -2460,6 +2602,37 @@ STYLES
     </StackPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <DataGrid x:Name="CallGrid"/>
+  </DockPanel>
+</Window>
+'@
+
+$script:RunXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Run a playbook" Width="760" Height="600" MinWidth="560" MinHeight="420" WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <TextBlock Text="Run a playbook" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+      <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take Azure scopes or web application targets are started in the Defender portal."/>
+    </StackPanel>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="RunStart" Content="Start session" Style="{StaticResource BtnAccent}" IsEnabled="False"/>
+      <Button x:Name="RunClose" Content="Close" Style="{StaticResource Btn}" Margin="0"/>
+    </StackPanel>
+    <StackPanel>
+      <TextBlock Text="Playbook" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
+      <ComboBox x:Name="RunPlaybook" DisplayMemberPath="Playbook" Height="30"/>
+      <TextBlock x:Name="RunDescription" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,6,0,12"/>
+      <TextBlock Text="Input" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
+      <ComboBox x:Name="RunKind" DisplayMemberPath="Name" Height="30"/>
+      <ComboBox x:Name="RunPick" DisplayMemberPath="Label" Height="30" Margin="0,8,0,0" ToolTip="Recent items of this kind; choosing one fills in its id below"/>
+      <TextBox x:Name="RunValue" Height="30" Margin="0,8,0,0" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
+      <TextBlock x:Name="RunPickNote" Foreground="#6B7280" TextWrapping="Wrap" Margin="0,6,0,0"/>
+      <TextBlock x:Name="RunNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,12,0,0"/>
+    </StackPanel>
   </DockPanel>
 </Window>
 '@
@@ -2975,6 +3148,108 @@ function Show-ToolCallWindow {
     }
 }
 
+function Show-RunChoices {
+    param([hashtable]$Window, [object]$Result)
+    $Window.RunPick.ItemsSource = @($Result.Choices)
+    $Window.RunPick.IsEnabled = [bool]@($Result.Choices).Count
+    $count = if (@($Result.Choices).Count) { '{0} recent items: choose one, or type an id.' -f @($Result.Choices).Count } else { 'No recent items found: type the id.' }
+    $Window.RunPickNote.Text = ("$count $($Result.Note)").Trim()
+}
+
+function Show-RunWindow {
+    if (-not $AllowRun) { return }
+    $win = New-ConsoleWindow $script:RunXaml
+    $d = Get-NamedElements -Window $win -Xaml $script:RunXaml
+    $d['Window'] = $win
+    $win.Tag = $d
+    $win.Owner = $script:Ui.Window
+    $consent = Get-ScopeSkipReason $script:RunScope
+    $d.RunNote.Text = if ($consent) { $consent } else { 'Loading playbooks...' }
+    $check = {
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $p = $x.RunPlaybook.SelectedItem
+        $k = $x.RunKind.SelectedItem
+        $problem = Test-RunInput -Playbook $p -Kind $(if ($k) { $k.Kind } else { '' }) -Value $x.RunValue.Text
+        $x.RunStart.IsEnabled = -not $problem
+        $x.RunNote.Text = $problem
+    }
+    $d.RunPlaybook.Add_SelectionChanged({
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $p = $x.RunPlaybook.SelectedItem
+        if (-not $p) { return }
+        $x.RunDescription.Text = $(if ($p.CanRun) { $p.Description } else { "$($p.Description) $($p.Reason)." }).Trim()
+        $x.RunKind.ItemsSource = @($p.Kinds | Where-Object { $script:RunInputKinds.Contains($_) } | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = $script:RunInputKinds[$_] } })
+        $x.RunKind.SelectedIndex = 0
+        $x.RunKind.IsEnabled = $x.RunValue.IsEnabled = [bool]@($p.Kinds).Count
+    })
+    $d['Choices'] = @{}
+    $d.RunKind.Add_SelectionChanged({
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $k = $x.RunKind.SelectedItem
+        $x.RunPick.ItemsSource = $null
+        $x.RunPickNote.Text = ''
+        $x.RunPick.IsEnabled = $false
+        if (-not $k -or $k.Kind -eq 'keyword') { $x.RunPick.Visibility = 'Collapsed'; return }
+        $x.RunPick.Visibility = 'Visible'
+        if ($x.Choices.ContainsKey($k.Kind)) { Show-RunChoices $x $x.Choices[$k.Kind]; return }
+        $x.RunPickNote.Text = 'Loading recent items...'
+        Start-ConsoleWork -Label "Recent $($k.Name)" -Command 'Get-RunInputChoices' -Arguments @{ Kind = $k.Kind } -Context $x -OnDone {
+            param($out, $err, $x)
+            if ($err) { $x.RunPickNote.Text = "Recent items could not be read: $err. Type the id instead."; return }
+            $r = @($out)[0]
+            $x.Choices[$r.Kind] = $r
+            if ($x.RunKind.SelectedItem -and $x.RunKind.SelectedItem.Kind -eq $r.Kind) { Show-RunChoices $x $r }
+        }
+    })
+    $d.RunPick.Add_SelectionChanged({
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        if ($x.RunPick.SelectedItem) { $x.RunValue.Text = $x.RunPick.SelectedItem.Value }
+    })
+    foreach ($c in $d.RunPlaybook, $d.RunKind) { $c.Add_SelectionChanged($check) }
+    $d.RunValue.Add_TextChanged($check)
+    $d.RunClose.Add_Click({ param($s) [Windows.Window]::GetWindow($s).Close() })
+    $d.RunStart.Add_Click({
+        param($s)
+        Invoke-ConsoleAction 'Run playbook' {
+            $x = [Windows.Window]::GetWindow($s).Tag
+            $p = $x.RunPlaybook.SelectedItem
+            $kind = if ($x.RunKind.SelectedItem) { $x.RunKind.SelectedItem.Kind } else { '' }
+            $value = "$($x.RunValue.Text)".Trim()
+            $problem = Test-RunInput -Playbook $p -Kind $kind -Value $value
+            if ($problem) { $x.RunNote.Text = $problem; return }
+            $what = if ($kind) { "$($script:RunInputKinds[$kind]): $value" } else { 'No input' }
+            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what`nAs: $($script:ContextInfo.Account)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
+            if ([Windows.MessageBox]::Show($text, 'Run a playbook', 'YesNo', 'Question', 'No') -ne 'Yes') { $x.RunNote.Text = 'Not started.'; return }
+            $x.RunStart.IsEnabled = $false
+            $x.RunNote.Text = 'Starting the session...'
+            Write-ConsoleLog "Run: starting a session from playbook $($p.UniqueName)"
+            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value } -Context $x -OnDone {
+                param($out, $err, $x)
+                if ($err) { $x.RunNote.Text = "The session was not started: $err"; $x.RunStart.IsEnabled = $true; Write-ConsoleLog "Run: refused: $err"; return }
+                $r = @($out)[0]
+                Write-ConsoleLog "Run: started session $($r.SessionId) ($($r.Status))"
+                $x.RunNote.Text = "Started session $($r.SessionId) ($($r.Status))."
+                Set-ConsoleStatus "Started Perception session $($r.SessionId)."
+                if ([Windows.MessageBox]::Show("The session started.`n`nSession id: $($r.SessionId)`nStatus: $($r.Status)`n`nOpen it in the Defender portal?", 'Run a playbook', 'YesNo', 'Information') -eq 'Yes') { Open-Url $r.Link }
+            }
+        }
+    })
+    $win.Show()
+    if ($consent) { return }
+    Start-ConsoleWork -Label 'Playbooks to run' -Command 'Get-RunPlaybooks' -Context $d -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.RunNote.Text = "Playbooks could not be read: $err"; return }
+        $rows = @($out | Where-Object { $null -ne $_ })
+        $x.RunPlaybook.ItemsSource = @($rows | Sort-Object @{ Expression = { -not $_.CanRun } }, Playbook)
+        $x.RunNote.Text = '{0} of {1} playbooks can be started here.' -f @($rows | Where-Object CanRun).Count, $rows.Count
+        if ($rows) { $x.RunPlaybook.SelectedIndex = 0 }
+    }
+}
+
 function Show-SessionWindow {
     param([object]$Row)
     if (-not $Row) { Set-ConsoleStatus 'Select a session first.'; return }
@@ -3102,6 +3377,12 @@ function Show-Console {
     $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $script:Ui.NavPlaybooks.Add_Checked({ Invoke-ConsoleAction 'Open Playbooks' { Select-ConsolePage 'Playbooks'; Show-PlaybookList } })
     $script:Ui.PlaybookLoad.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
+    if ($AllowRun) {
+        $script:Ui.PlaybookRun.Visibility = 'Visible'
+        $script:Ui.PlaybookRun.Add_Click({ Invoke-ConsoleAction 'Run playbook' { Show-RunWindow } })
+        $win.Title = 'Perception Audit Console - Run mode'
+        Write-ConsoleLog 'Run mode is on'
+    }
     $script:Ui.SessionPlaybooks.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
     $script:Ui.PlaybookSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search playbooks' { Show-PlaybookList } })
     $script:Ui.PlaybookSessions.Add_Click({ Invoke-ConsoleAction 'Playbook sessions' { Open-PlaybookSessions } })
@@ -3141,7 +3422,7 @@ $script:UpdateAvailable = Test-UpdateAvailable
 if ($script:UpdateAvailable) { Write-Host "This copy is not the latest version of the tool. Get the latest: $script:LatestPage" -ForegroundColor Yellow }
 
 $mode = $PSCmdlet.ParameterSetName
-$scopes = Get-RequiredScope -Mode $mode -Skip $Skip -IncludeAudit:($mode -eq 'Collect')
+$scopes = Get-RequiredScope -Mode $mode -Skip $Skip -IncludeAudit:($mode -eq 'Collect') -AllowRun:$AllowRun
 $connect = New-ConnectSettings -Scopes $scopes -Tenant $TenantId -Client $ClientId -SignIn:($mode -eq 'SignIn')
 try { Connect-GraphSession -Connect $connect -DeviceCode:$DeviceCode -Fresh:($mode -eq 'SignIn') }
 catch {
@@ -3154,7 +3435,7 @@ catch {
 }
 $context = Get-MgContext
 if ($mode -eq 'Gui') {
-    $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode 'SignIn') -Granted @($context.Scopes)
+    $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode 'SignIn' -AllowRun:$AllowRun) -Granted @($context.Scopes)
     Show-Console -Context $context
     return
 }

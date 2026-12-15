@@ -467,7 +467,7 @@ Describe 'Console data' {
 
 Describe 'Console windows' {
     It 'defines well-formed windows once the styles are in' {
-        foreach ($x in $script:MainXaml, $script:SessionXaml) {
+        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml) {
             { [xml]($x.Replace('STYLES', $script:ConsoleStyles)) } | Should -Not -Throw
         }
     }
@@ -819,5 +819,101 @@ Describe 'Playbooks' {
         $d.Playbooks[0].Manual | Should -Be 1
         @($d.Sessions).Count | Should -Be 1
         $d.Sessions[0].Playbook | Should -Be 'Extract threat intelligence'
+    }
+}
+
+Describe 'Run mode' {
+    BeforeAll {
+        $script:Triage = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p1'; uniqueName = 'triage-alert'; displayName = 'Triage an alert'; description = 'Triage one alert.'; acceptedInputTypes = @('defenderAlertId') })
+        $script:Recon = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p2'; uniqueName = 'map-exposure'; displayName = 'Map exposure'; description = 'Map one subscription.'; acceptedInputTypes = @('azureSubscriptionId', 'keyword') })
+        $script:NoInput = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p3'; uniqueName = 'weekly-brief'; displayName = 'Weekly brief'; description = ''; acceptedInputTypes = @() })
+    }
+    It 'asks for the permission that starts sessions only when Run mode is on' {
+        Get-RequiredScope -Mode 'Gui' | Should -Not -Contain 'Perception.Manage.All'
+        Get-RequiredScope -Mode 'Gui' -AllowRun | Should -Contain 'Perception.Manage.All'
+        Get-RequiredScope -Mode 'SignIn' -AllowRun | Should -Contain 'Perception.Manage.All'
+        Get-RequiredScope -Mode 'Collect' | Should -Not -Contain 'Perception.Manage.All'
+        $script:OptionalScopes | Should -Contain 'Perception.Manage.All'
+        Get-RequiredScope -Mode 'Gui' -AllowRun | Should -Contain 'ThreatIntelligence.Read.All'
+        $script:OptionalScopes | Should -Contain 'ThreatIntelligence.Read.All'
+    }
+    It 'offers only playbooks whose inputs are incidents, alerts, articles or keywords' {
+        $script:Triage.CanRun | Should -BeTrue
+        $script:Recon.CanRun | Should -BeFalse
+        $script:Recon.Reason | Should -BeLike '*azureSubscriptionId*Defender portal*'
+        $script:NoInput.CanRun | Should -BeTrue
+        $script:NoInput.Inputs | Should -Be 'None'
+    }
+    It 'checks the input before anything is sent' {
+        Test-RunInput -Playbook $script:Triage -Kind 'defenderAlertId' -Value 'da638123456789_-1234' | Should -BeNullOrEmpty
+        Test-RunInput -Playbook $script:Triage -Kind 'defenderAlertId' -Value '' | Should -BeLike 'Enter the*'
+        Test-RunInput -Playbook $script:Triage -Kind 'defenderAlertId' -Value 'a b;c' | Should -BeLike '*letters, digits*'
+        Test-RunInput -Playbook $script:Triage -Kind 'defenderIncidentId' -Value '42' | Should -BeLike '*does not take*'
+        Test-RunInput -Playbook $script:Recon -Kind 'keyword' -Value 'x' | Should -BeLike '*cannot be started from the console*'
+        Test-RunInput -Playbook $script:NoInput -Kind '' -Value '' | Should -BeNullOrEmpty
+        Test-RunInput -Playbook $script:NoInput -Kind '' -Value 'x' | Should -BeLike '*takes no input*'
+        Test-RunInput -Playbook $null -Kind '' -Value '' | Should -Be 'Choose a playbook.'
+    }
+    It 'builds the request the sessions API documents' {
+        $body = New-RunSessionBody -Playbook $script:Triage -Kind 'defenderAlertId' -Value ' da1234567 '
+        $body.'playbookDefinition@odata.bind' | Should -Be 'https://graph.microsoft.com/beta/security/agenticSecurity/playbookDefinitions/p1'
+        $json = $body | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        @($json.inputs).Count | Should -Be 1
+        $json.inputs[0].kind | Should -Be 'defenderAlertId'
+        $json.inputs[0].value | Should -Be 'da1234567'
+        ((New-RunSessionBody -Playbook $script:NoInput -Kind '' -Value '') | ConvertTo-Json -Depth 8) | Should -Match '"inputs":\s*\[\s*\]'
+    }
+    It 'starts the session with one POST and returns its id and portal link' {
+        Mock Invoke-Graph { [pscustomobject]@{ id = 's-1'; status = 'running'; statusDetail = 'inProgress' } } -ParameterFilter { $Method -eq 'POST' -and $Uri -like '*/agenticSecurity/sessions' }
+        $r = Start-PerceptionSession -Playbook $script:Triage -Kind 'defenderAlertId' -Value 'da1234567'
+        $r.SessionId | Should -Be 's-1'
+        $r.Status | Should -Be 'running, inProgress'
+        $r.Link | Should -Be 'https://security.microsoft.com/perception/session/s-1'
+        Should -Invoke Invoke-Graph -Times 1 -Exactly
+    }
+    It 'sends nothing when the input is not valid or the playbook is not allowed' {
+        Mock Invoke-Graph { throw 'must not be called' }
+        { Start-PerceptionSession -Playbook $script:Recon -Kind 'keyword' -Value 'x' } | Should -Throw '*cannot be started*'
+        { Start-PerceptionSession -Playbook $script:Triage -Kind 'defenderAlertId' -Value '' } | Should -Throw 'Enter the*'
+        Should -Invoke Invoke-Graph -Times 0
+    }
+    It 'accepts the triage alert input, which the playbook list uses but the documentation does not yet name' {
+        $t = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p4'; displayName = 'Triage alert'; acceptedInputTypes = @('defenderTriageAlertId', 'defenderAlertId') })
+        $t.CanRun | Should -BeTrue
+        Test-RunInput -Playbook $t -Kind 'defenderTriageAlertId' -Value 'ri2276f2fa-2fd7-4cfa-bb1e-ec01eb07bcd4_aml' | Should -BeNullOrEmpty
+    }
+    It 'lists recent alerts and the alerts used in recent sessions, once each' {
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'da1'; title = 'Alert one'; severity = 'high'; createdDateTime = '2026-12-10T08:00:00Z'; incidentId = '7' }) } -ParameterFilter { $Uri -like '*alerts_v2*' }
+        Mock Get-GraphAll { @([pscustomobject]@{ createdDateTime = '2026-12-11T08:00:00Z'; inputs = @([pscustomobject]@{ kind = 'defenderAlertId'; value = 'da1'; displayName = 'Alert one' }, [pscustomobject]@{ kind = 'defenderAlertId'; value = 'da2'; displayName = 'Alert two' }) }) } -ParameterFilter { $Uri -like '*agenticSecurity/sessions*' }
+        $r = Get-RunInputChoices -Kind 'defenderAlertId' -Days 7
+        @($r.Choices.Value) | Should -Be @('da2', 'da1')
+        $r.Choices[1].Label | Should -Be 'Alert one (high, 2026-12-10)'
+        $r.Note | Should -BeNullOrEmpty
+    }
+    It 'falls back to Advanced Hunting for alerts and names incidents after their alerts when Graph refuses' {
+        Mock Get-GraphAll { throw 'Forbidden' } -ParameterFilter { $Uri -like '*alerts_v2*' -or $Uri -like '*security/incidents*' }
+        Mock Get-GraphAll { @() } -ParameterFilter { $Uri -like '*agenticSecurity/sessions*' }
+        Mock Invoke-HuntingQuery { @([pscustomobject]@{ AlertId = 'da9'; Title = 'Hunted'; Severity = 'Low'; Timestamp = '2026-12-09T08:00:00Z' }) }
+        $a = Get-RunInputChoices -Kind 'defenderAlertId' -Days 7
+        $a.Choices[0].Value | Should -Be 'da9'
+        $a.Note | Should -BeLike '*Advanced Hunting*'
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'da1'; title = 'Alert one'; severity = 'high'; createdDateTime = '2026-12-10T08:00:00Z'; incidentId = '7' }) } -ParameterFilter { $Uri -like '*alerts_v2*' }
+        $i = Get-RunInputChoices -Kind 'defenderIncidentId' -Days 7
+        $i.Choices[0].Value | Should -Be '7'
+        $i.Choices[0].Label | Should -BeLike '7: Alert one*'
+        $i.Note | Should -BeLike '*SecurityIncident.Read.All*'
+    }
+    It 'says when threat intelligence articles need a licence, and still offers articles from recent sessions' {
+        Mock Get-GraphAll { throw 'notAllowed' } -ParameterFilter { $Uri -like '*threatIntelligence/articles*' }
+        Mock Get-GraphAll { @([pscustomobject]@{ createdDateTime = '2026-12-11T08:00:00Z'; inputs = @([pscustomobject]@{ kind = 'defenderThreatIntelligenceId'; value = 'a-1'; displayName = 'Profile' }) }) } -ParameterFilter { $Uri -like '*agenticSecurity/sessions*' }
+        $r = Get-RunInputChoices -Kind 'defenderThreatIntelligenceId' -Days 7
+        $r.Choices[0].Value | Should -Be 'a-1'
+        $r.Note | Should -BeLike '*need*recent sessions*'
+    }
+    It 'keeps every other write out of the console' {
+        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Audit-Console.ps1')
+        $writes = [regex]::Matches($code, "Invoke-Graph -Method '(POST|PATCH|PUT|DELETE)'[^\r\n]*") | ForEach-Object { $_.Value }
+        @($writes | Where-Object { $_ -notmatch '\$batchUri|/\$batch|auditLog/queries|getByIds|/agenticSecurity/sessions"' }).Count | Should -Be 0
+        @($writes | Where-Object { $_ -match '/agenticSecurity/sessions' }).Count | Should -Be 1
     }
 }

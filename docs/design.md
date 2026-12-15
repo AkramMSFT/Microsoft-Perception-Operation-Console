@@ -12,7 +12,7 @@ Audience: SOC leads, security auditors, and compliance teams who review Percepti
 
 | Principle | Meaning |
 |---|---|
-| Read-only | The console reads and exports. It does not start, steer, approve, or stop sessions, and changes nothing in the tenant. |
+| Read-only by default | The console reads and exports, and changes nothing in the tenant. The one exception is Run mode, turned on at launch with `-AllowRun`: it can start a session from a blue team playbook through the Graph sessions API, after a confirmation. The console never steers, approves, or stops sessions. |
 | Session first | Every view can be narrowed to one session, and every record shows the session it belongs to, or how it was tied to it (session id, or agent and time window). |
 | Say where it came from | Every row carries its source, and every view says which sources were unavailable and why. A missing source never fails the whole view. |
 | Honest coverage | Data that exists only in the portal (Insights dashboards, approval history in the session chat) is listed as a known gap, not implied. |

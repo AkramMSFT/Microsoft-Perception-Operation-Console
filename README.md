@@ -2,7 +2,7 @@
 
 Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack: who started each session, what the agents did, which tools and MCP servers they called, what they read through Microsoft Graph, which policies they changed, how they signed in, what was set up, and the work behind Perception consumption.
 
-The tool is read-only. It changes nothing in the tenant.
+The tool is read-only by default: it changes nothing in the tenant. The one exception is the console's opt-in [Run mode](#run-mode), which can start Perception sessions from playbooks only when you launch it with `-AllowRun`.
 
 ## Contents
 
@@ -11,6 +11,7 @@ The tool is read-only. It changes nothing in the tenant.
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Permissions](#permissions)
+- [Run mode](#run-mode)
 - [The evidence pack](#the-evidence-pack)
 - [Consumption and cost](#consumption-and-cost)
 - [How it works](#how-it-works)
@@ -40,7 +41,7 @@ Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downlo
 | Sessions | Every session in the period: start, minutes, who started it, and after Load playbooks the playbook it ran, how it was started, its status and its named inputs (such as the threat intelligence article), agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter by how it was started, export, open a session, or open it in Defender |
 | Session window | Summary (the session's numbers, and its record and agent runs when `Perception.Read.All` is consented), Timeline (every observability record, tool run with its input, Graph request and sign-in, filterable by source), Tools, Transcript (every agent message, tool request with its arguments, and tool output, with the selected message in full below; choose Approvals for each approval request with the reply, the decision, and the user id of the person who gave it) | Open in Defender, export the timeline or transcript, filter the transcript by message type and hide usage markers, save the session's evidence pack (with the transcript once it has been loaded) |
 | Agents | Each Perception agent from the Agent 365 registry: coverage, active risk indicators, platform, lifecycle, agent user, events and tool calls in 30 days, and every field of the selected agent | Search, export, jump to the agent's activity or sessions |
-| Playbooks | Every Perception playbook with its agents and inputs, and how many sessions in the period ran it, started by a person or automatically; read from the Perception MCP server after a browser sign-in | Load playbooks, search, its sessions, open in Defender, export |
+| Playbooks | Every Perception playbook with its agents and inputs, and how many sessions in the period ran it, started by a person or automatically; read from the Perception MCP server after a browser sign-in | Load playbooks, search, its sessions, open in Defender, export; in Run mode, Run playbook... |
 | Activity | One view at a time: risk indicators per agent with their evidence, all tool calls per agent from the Agent 365 observability records, what each agent worked on (incidents, alerts, articles, devices, files, IP addresses, users, emails) with their names, failed tool calls with the Graph object each was about, objects each agent touched through Microsoft Graph with their name and real type and whether each request worked, Defender data tool calls with their inputs (last 2 days at most), Defender data tools per agent, actions beyond tools, Microsoft Graph requests, sign-ins, Perception API calls, MCP and API clients | Choose the view and an agent, search, export; on All tool calls per agent, double-click a row (or Calls...) for each call with its session, and open the session from there |
 | Changes | Whether each agent only read or also changed something, the actions agents submitted or decided and the Web App Pen Test plans they recorded as approved, with who decided them and whether they changed Azure, changes made by agents in Entra, Conditional Access, PIM and Intune, Conditional Access policies agents created, changed or deleted, agent setup and role changes, and who set up the Perception pay-as-you-go entitlement or changed Azure budgets | Choose the view and an agent, search, export |
 | Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
@@ -92,6 +93,26 @@ The session transcript comes from the Perception MCP server, which takes a token
 Each Graph permission needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
 
 The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender.
+
+## Run mode
+
+The console can start a Perception session from a playbook, but only when you ask for it at launch:
+
+```powershell
+.\Start-Console.cmd -AllowRun -TenantId <tenant id or domain>
+```
+
+Without `-AllowRun` the console stays read-only and has no way to start anything. With it:
+
+- The window title says **Run mode**, and the Playbooks page shows **Run playbook...**.
+- The console also asks for `Perception.Manage.All`, delegated, and `ThreatIntelligence.Read.All` to list articles. An administrator consents to it once. When it is not consented, the console opens normally and Run playbook explains why it cannot start sessions.
+- Only playbooks whose inputs are all Defender incidents, Defender alerts (including alerts to triage), threat intelligence articles or keywords can be started, and playbooks that take no input. Playbooks that take Azure subscriptions, Azure identities or web application targets assess or change the environment; they are listed with the reason and are started in the Defender portal.
+- Each input offers recent items to choose from, or an id can be typed: alerts from the last 30 days (Microsoft Graph with `SecurityAlert.Read.All`, otherwise Advanced Hunting), incidents (with `SecurityIncident.Read.All`, otherwise named after their latest alert), Microsoft threat intelligence articles (with `ThreatIntelligence.Read.All`, which Run mode also asks for; no separate licence is needed with Defender XDR), and the items of that kind used in recent sessions.
+- The input is checked before anything is sent, and a confirmation names the playbook, the input and your account. Nothing is sent until you select **Yes**.
+- The session is created through the Perception API in Microsoft Graph (`POST /beta/security/agenticSecurity/sessions`). It runs as you, records you as its initiator, needs run access to every agent in the playbook, and is billed like any other session. Microsoft Graph logs the call with your account (`GraphAPIAuditEvents`, which `perception-api-activity` reads), and the console log records the playbook and the session id.
+- To end a session, stop it in Perception. The console does not stop sessions, and a stop cannot be undone.
+
+`-Collect`, `-Session` and the session transcript never start or stop anything, in any mode.
 
 ## The evidence pack
 
@@ -153,6 +174,7 @@ The queries in `queries/` are a copy of `queries/10-perception` in the AI-Agent-
 | `-Transcript` | Session | Add the transcript and summary from the Perception MCP server (a browser sign-in) |
 | `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
 | `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
+| `-AllowRun` | Gui | Run mode: the Playbooks page can start sessions from playbooks; asks for `Perception.Manage.All` |
 | `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
 
 ## Limitations
