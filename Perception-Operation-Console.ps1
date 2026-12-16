@@ -1670,6 +1670,126 @@ function Start-PerceptionSession {
     }
 }
 
+# ---------------------------------------------------------------------------------------------
+# Runs started from this console: each one's status is read every 30 seconds until it finishes, and a Windows notification
+# says so. runs.json in the console's data folder holds them per tenant for seven days, so a run still going when the console
+# closes is picked up when it opens again. It holds ids, the playbook, the input shown at the start, and status; no output.
+# ---------------------------------------------------------------------------------------------
+$script:RunFinished = @('succeeded', 'failed', 'skipped', 'cancelled', 'canceled')
+
+function Test-RunFinished { param([string]$Status) $script:RunFinished -contains "$Status".ToLowerInvariant() }
+
+function Get-RunListPath { Join-Path $script:DataRoot 'runs.json' }
+
+function Read-RunList {
+    param([string]$TenantId, [int]$Days = 7)
+    $path = Get-RunListPath
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    $since = (Get-Date).ToUniversalTime().AddDays(-$Days)
+    try { $all = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json | ForEach-Object { ConvertTo-RunRecord $_ }) } catch { Write-Verbose $_.Exception.Message; return @() }
+    $when = [datetime]::MinValue
+    @($all | Where-Object {
+            $_.SessionId -match $script:GuidPattern -and (-not $TenantId -or $_.TenantId -eq $TenantId.ToLowerInvariant()) -and
+            [datetime]::TryParse($_.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$when) -and $when -ge $since
+        })
+}
+
+function ConvertTo-RunRecord {
+    param([object]$Run)
+    $started = $Run.StartedUtc
+    if ($started -is [datetime]) { $started = $started.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    [pscustomobject]@{
+        StartedUtc = "$started"; Playbook = "$($Run.Playbook)"; Input = "$($Run.Input)"; Status = "$($Run.Status)"; Detail = "$($Run.Detail)"
+        Outputs = "$($Run.Outputs)"; FinishedUtc = "$($Run.FinishedUtc)"; SessionId = "$($Run.SessionId)".ToLowerInvariant(); TenantId = "$($Run.TenantId)".ToLowerInvariant()
+    }
+}
+
+# Writes this tenant's runs and keeps every other tenant's.
+function Save-RunList {
+    param([object[]]$Runs, [string]$TenantId)
+    $path = Get-RunListPath
+    $others = @()
+    if (Test-Path -LiteralPath $path) {
+        try { $others = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json | Where-Object { "$($_.TenantId)" -ne $TenantId } | ForEach-Object { ConvertTo-RunRecord $_ }) } catch { Write-Verbose $_.Exception.Message }
+    }
+    $null = New-Item -ItemType Directory -Force -Path $script:DataRoot
+    $rows = @($others) + @($Runs | Where-Object { $_ } | Select-Object -First 50)
+    ConvertTo-Json -InputObject @($rows) -Depth 3 | Set-Content -LiteralPath $path -Encoding utf8
+}
+
+# The status of each run, and for a finished one how many outputs it has.
+function Get-RunStates {
+    param([string[]]$SessionIds)
+    foreach ($id in @($SessionIds | Where-Object { "$_" -match $script:GuidPattern })) {
+        try {
+            $r = Invoke-Graph -Uri "$script:GraphBeta/security/agenticSecurity/sessions/$id`?`$select=id,status,statusDetail,lastModifiedDateTime"
+            $outputs = ''
+            if (Test-RunFinished $r.status) { $outputs = @(Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions/$id/outputs").Count }
+            [pscustomobject]@{ SessionId = $id; Status = "$($r.status)"; Detail = "$($r.statusDetail)"; Outputs = "$outputs"; Error = '' }
+        } catch { [pscustomobject]@{ SessionId = $id; Status = ''; Detail = ''; Outputs = ''; Error = "$($_.Exception.Message)" } }
+    }
+}
+
+# The runs with the new states applied, and those that finished with this update.
+function Merge-RunStates {
+    param([object[]]$Runs, [object[]]$States)
+    $byId = @{}; foreach ($st in @($States | Where-Object { $_ -and -not $_.Error })) { $byId["$($st.SessionId)".ToLowerInvariant()] = $st }
+    $finished = [Collections.Generic.List[object]]::new()
+    foreach ($r in @($Runs | Where-Object { $_ })) {
+        $st = $byId[$r.SessionId]
+        if (-not $st) { continue }
+        $was = Test-RunFinished $r.Status
+        $r.Status = $st.Status; $r.Detail = $st.Detail; $r.Outputs = $st.Outputs
+        if (-not $was -and (Test-RunFinished $st.Status)) {
+            $r.FinishedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $finished.Add($r)
+        }
+    }
+    [pscustomobject]@{ Runs = @($Runs); Finished = $finished.ToArray() }
+}
+
+function Get-RunNotice {
+    param([object]$Run)
+    $outputs = if ("$($Run.Outputs)" -eq '1') { '1 output' } elseif ("$($Run.Outputs)") { "$($Run.Outputs) outputs" } else { 'no outputs yet' }
+    $title = if ("$($Run.Status)" -eq 'succeeded') { 'Perception session finished' } else { "Perception session $($Run.Status)" }
+    $text = "$($Run.Playbook): $($Run.Status), $outputs."
+    if ($Run.Detail -and $Run.Status -ne 'succeeded') { $text += " $($Run.Detail)" }
+    [pscustomobject]@{ Title = $title; Text = "$text Click to see the results." }
+}
+
+# A session's outputs, saved under the console's data folder; text outputs are read back to show in the session window.
+function Get-SessionOutputs {
+    param([string]$SessionId, [string]$Folder)
+    if ($SessionId -notmatch $script:GuidPattern) { throw "Not a session id: $SessionId" }
+    $reason = Get-ScopeSkipReason 'Perception.Read.All'
+    if ($reason) { throw $reason }
+    if (-not $Folder) { $Folder = Join-Path (Join-Path $script:DataRoot 'outputs') $SessionId.ToLowerInvariant() }
+    $base = "$script:GraphBeta/security/agenticSecurity/sessions/$SessionId"
+    $n = 0
+    foreach ($o in @(Get-GraphAll "$base/outputs")) {
+        $n++
+        $row = [ordered]@{ Number = $n; Kind = "$($o.kind)"; ContentType = ''; Size = ''; File = ''; Path = ''; Text = ''; Error = '' }
+        try {
+            $saved = Save-SessionOutput -Uri "$base/outputs/$($o.id)/content" -Folder $Folder -BaseName ('{0:D2}-{1}' -f $n, $o.kind)
+            $row.ContentType = $saved.ContentType; $row.Size = '{0:N0} bytes' -f $saved.Bytes; $row.Path = $saved.Path; $row.File = Split-Path -Leaf $saved.Path
+            $row.Text = Get-OutputText -Path $saved.Path
+        } catch { $row.Error = "$($_.Exception.Message)"; $row.Text = "This output could not be read: $($row.Error)" }
+        [pscustomobject]$row
+    }
+}
+
+# The text to show for a saved output: text formats up to 2 MB; for anything else a pointer to the file.
+function Get-OutputText {
+    param([string]$Path)
+    $ext = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+    $size = (Get-Item -LiteralPath $Path).Length
+    if ($ext -notin '.md', '.txt', '.json', '.csv', '.html', '.svg') { return "A $ext file of $('{0:N0}' -f $size) bytes. Open file shows it." }
+    if ($size -gt 2MB) { return "A $ext file of $('{0:N0}' -f $size) bytes, too large to show here. Open file shows it." }
+    $text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    if ($ext -eq '.json') { try { $text = $text | ConvertFrom-Json -Depth 50 | ConvertTo-Json -Depth 50 } catch { Write-Verbose 'Not JSON.' } }
+    $text
+}
+
 # Session rows from the observability records with the playbook, start method, status and inputs added where the MCP server
 # returned the session.
 function Merge-SessionPlaybook {
@@ -2477,6 +2597,7 @@ STYLES
           <ComboBox x:Name="Period" Width="120" Margin="0,0,12,0" SelectedIndex="1">
             <ComboBoxItem Content="Last 1 day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
           </ComboBox>
+          <Button x:Name="RunsButton" Content="Runs" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Sessions started from this console, with their status and results"/>
           <Button x:Name="Refresh" Content="Refresh" Style="{StaticResource Btn}"/>
           <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
         </StackPanel>
@@ -2642,6 +2763,20 @@ STYLES
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <TabControl x:Name="Tabs" Background="White">
       <TabItem Header="Summary"><DataGrid x:Name="SummaryGrid" Margin="8"/></TabItem>
+      <TabItem x:Name="OutputsTab" Header="Outputs">
+        <DockPanel Margin="8">
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <Button x:Name="LoadOutputs" Content="Load outputs" Style="{StaticResource BtnAccent}"/>
+              <Button x:Name="OpenOutput" Content="Open file" Style="{StaticResource Btn}"/>
+              <Button x:Name="OutputFolder" Content="Open folder" Style="{StaticResource Btn}" Margin="0"/>
+            </StackPanel>
+            <TextBlock x:Name="OutputCount" Foreground="#6B7280" VerticalAlignment="Center" TextWrapping="Wrap"/>
+          </DockPanel>
+          <DataGrid x:Name="OutputGrid" DockPanel.Dock="Top" Height="130"/>
+          <TextBox x:Name="OutputText" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+        </DockPanel>
+      </TabItem>
       <TabItem Header="Timeline">
         <DockPanel Margin="8">
           <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
@@ -2700,6 +2835,31 @@ STYLES
     </StackPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <DataGrid x:Name="CallGrid"/>
+  </DockPanel>
+</Window>
+'@
+
+$script:RunsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Runs" Width="1100" Height="520" MinWidth="700" MinHeight="320" WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+        <Button x:Name="RunsOpen" Content="Open results" Style="{StaticResource BtnAccent}"/>
+        <Button x:Name="RunsDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+        <Button x:Name="RunsCheck" Content="Check now" Style="{StaticResource Btn}" Margin="0"/>
+      </StackPanel>
+      <StackPanel>
+        <TextBlock Text="Runs" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+        <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Sessions started from this console in this tenant in the last seven days. Each is checked every 30 seconds while the console is open, and a Windows notification says when it finishes. Times are UTC."/>
+      </StackPanel>
+    </DockPanel>
+    <TextBlock x:Name="RunsNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <DataGrid x:Name="RunsGrid"/>
   </DockPanel>
 </Window>
 '@
@@ -3464,6 +3624,7 @@ function Show-RunWindow {
             $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
             if ([Windows.MessageBox]::Show($text, 'Run a playbook', 'YesNo', 'Question', 'No') -ne 'Yes') { $x.RunNote.Text = 'Not started.'; return }
             $x.RunStart.IsEnabled = $false
+            $x['RunWhat'] = ($what -replace "`n", '; ')
             $x.RunNote.Text = 'Starting the session...'
             Write-ConsoleLog "Run: starting a session from playbook $($p.UniqueName)"
             Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub } -Context $x -OnDone {
@@ -3472,8 +3633,9 @@ function Show-RunWindow {
                 $r = @($out)[0]
                 Write-ConsoleLog "Run: started session $($r.SessionId) ($($r.Status))"
                 $x.RunNote.Text = "Started session $($r.SessionId) ($($r.Status))."
-                Set-ConsoleStatus "Started Perception session $($r.SessionId)."
-                if ([Windows.MessageBox]::Show("The session started.`n`nSession id: $($r.SessionId)`nStatus: $($r.Status)`n`nOpen it in the Defender portal?", 'Run a playbook', 'YesNo', 'Information') -eq 'Yes') { Open-Url $r.Link }
+                Set-ConsoleStatus "Started Perception session $($r.SessionId). Runs at the top shows its progress."
+                Add-ConsoleRun -SessionId $r.SessionId -Playbook $x.RunPlaybook.SelectedItem.Playbook -InputText $x.RunWhat -Status $r.Status
+                if ([Windows.MessageBox]::Show("The session started.`n`nSession id: $($r.SessionId)`nStatus: $($r.Status)`n`nThe console checks it every 30 seconds while it is open and shows a Windows notification when it finishes; Runs at the top lists it with its results.`n`nOpen it in the Defender portal too?", 'Run a playbook', 'YesNo', 'Information') -eq 'Yes') { Open-Url $r.Link }
             }
         }
     })
@@ -3489,8 +3651,117 @@ function Show-RunWindow {
     }
 }
 
+function Start-OutputLoad {
+    param([hashtable]$Window)
+    if ($Window['OutputsLoading']) { return }
+    $Window['OutputsLoading'] = $true
+    $Window.LoadOutputs.IsEnabled = $false
+    $Window.OutputCount.Text = 'Loading the outputs...'
+    Start-ConsoleWork -Label 'session outputs' -Command 'Get-SessionOutputs' -Arguments @{ SessionId = $Window.SessionId } -Context $Window -OnDone {
+        param($out, $err, $x)
+        $x['OutputsLoading'] = $false
+        $x.LoadOutputs.IsEnabled = $true
+        if ($err) { $x.OutputCount.Text = "The outputs could not be read: $err"; return }
+        $rows = @($out | Where-Object { $null -ne $_ })
+        $x.OutputGrid.ItemsSource = @($rows | Select-Object Number, Kind, ContentType, Size, File, Error, Path, Text)
+        $x.OutputCount.Text = if ($rows) { '{0} outputs, saved in {1}. Choose one to read it; the agents'' full findings and steps are in the Transcript tab.' -f $rows.Count, (Split-Path -Parent @($rows | Where-Object Path)[0].Path) } else { 'This session has no outputs. A running session adds them as its agents finish; the agents'' findings and steps are in the Transcript tab.' }
+        if ($rows) { $x.OutputGrid.SelectedIndex = 0 }
+        foreach ($c in $x.OutputGrid.Columns) { if ("$($c.Header)" -in 'Path', 'Text') { $c.Visibility = 'Collapsed' } }
+    }
+}
+
+# A run's session window: the run record stands in for the observability row, which arrives minutes later.
+function Open-RunSession {
+    param([object]$Run, [switch]$Outputs)
+    if (-not $Run) { Set-ConsoleStatus 'Choose a run first.'; return }
+    $row = [pscustomobject]@{ SessionId = $Run.SessionId; Started = "$($Run.StartedUtc)".Replace('T', ' ').TrimEnd('Z'); Minutes = ''; StartedBy = $script:ContextInfo.Account; Agents = ''; Playbook = $Run.Playbook; Input = $Run.Input; Status = $Run.Status }
+    Show-SessionWindow $row -Outputs:$Outputs
+}
+
+function Add-ConsoleRun {
+    param([string]$SessionId, [string]$Playbook, [string]$InputText, [string]$Status)
+    $run = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $SessionId; TenantId = $script:ContextInfo.TenantId; Playbook = $Playbook; Input = $InputText; Status = ($Status -split ',')[0].Trim(); StartedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') })
+    $script:Runs = @($run) + @($script:Runs)
+    Save-RunList -Runs $script:Runs -TenantId $script:ContextInfo.TenantId.ToLowerInvariant()
+    Update-RunsView
+}
+
+function Update-RunsView {
+    $running = @($script:Runs | Where-Object { -not (Test-RunFinished $_.Status) }).Count
+    $script:Ui.RunsButton.Content = if ($running) { "Runs ($running running)" } else { 'Runs' }
+    if ($AllowRun -or @($script:Runs).Count) { $script:Ui.RunsButton.Visibility = 'Visible' }
+    $w = $script:RunsWindow
+    if ($w -and $w.IsLoaded) {
+        $x = $w.Tag
+        $keep = if ($x.RunsGrid.SelectedItem) { $x.RunsGrid.SelectedItem.SessionId } else { '' }
+        $x.RunsGrid.ItemsSource = @($script:Runs | Select-Object StartedUtc, Playbook, Input, Status, Detail, Outputs, FinishedUtc, SessionId)
+        if ($keep) { $x.RunsGrid.SelectedItem = @($x.RunsGrid.ItemsSource | Where-Object SessionId -EQ $keep)[0] }
+        $x.RunsNote.Text = if (@($script:Runs).Count) { '{0} runs, {1} running. Open results shows the outputs of the run you choose.' -f @($script:Runs).Count, $running } else { 'No runs yet. Start one with Run playbook... on the Playbooks page.' }
+    }
+}
+
+function Show-RunsWindow {
+    if ($script:RunsWindow -and $script:RunsWindow.IsLoaded) { $script:RunsWindow.Activate() | Out-Null; return }
+    $win = New-ConsoleWindow $script:RunsXaml
+    $d = Get-NamedElements -Window $win -Xaml $script:RunsXaml
+    $d['Window'] = $win
+    Enable-GridSorting $d
+    $win.Tag = $d
+    $win.Owner = $script:Ui.Window
+    $script:RunsWindow = $win
+    $selected = { param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.RunsGrid.SelectedItem; if ($r) { @($script:Runs | Where-Object SessionId -EQ $r.SessionId)[0] } }
+    $d['Selected'] = $selected
+    $d.RunsOpen.Add_Click({ param($s) Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
+    $d.RunsGrid.Add_MouseDoubleClick({ param($s) Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
+    $d.RunsDefender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $r = & ([Windows.Window]::GetWindow($s).Tag.Selected) $s; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
+    $d.RunsCheck.Add_Click({ Invoke-ConsoleAction 'Check runs' { Start-RunPoll -All } })
+    $win.Show()
+    Update-RunsView
+}
+
+# Reads the status of the runs still going (or, with -All, of every run), one piece of work at a time.
+function Start-RunPoll {
+    param([switch]$All)
+    if ($script:RunPollBusy) { return }
+    $ids = @($script:Runs | Where-Object { $All -or -not (Test-RunFinished $_.Status) } | ForEach-Object SessionId)
+    if (-not $ids) { return }
+    $script:RunPollBusy = $true
+    Start-ConsoleWork -Label 'run status' -Command 'Get-RunStates' -Arguments @{ SessionIds = $ids } -OnDone {
+        param($out, $err)
+        $script:RunPollBusy = $false
+        if ($err) { Write-ConsoleLog "Run status could not be read: $err"; return }
+        $merged = Merge-RunStates -Runs $script:Runs -States @($out)
+        $script:Runs = $merged.Runs
+        Save-RunList -Runs $script:Runs -TenantId $script:ContextInfo.TenantId.ToLowerInvariant()
+        foreach ($r in $merged.Finished) {
+            Write-ConsoleLog "Run: session $($r.SessionId) $($r.Status), $($r.Outputs) outputs"
+            Show-RunNotice $r
+        }
+        Update-RunsView
+    }
+}
+
+# A Windows notification from the console's icon in the notification area; clicking it opens the run's results.
+function Show-RunNotice {
+    param([object]$Run)
+    $n = Get-RunNotice $Run
+    Set-ConsoleStatus "$($n.Title): $($n.Text)"
+    if (-not $script:Tray) {
+        Add-Type -AssemblyName System.Drawing
+        $script:Tray = New-Object System.Windows.Forms.NotifyIcon
+        $script:Tray.Icon = [System.Drawing.SystemIcons]::Information
+        $script:Tray.Text = 'Microsoft Perception Operation Console'
+        $script:Tray.Add_BalloonTipClicked({ Invoke-ConsoleAction 'Open results' { $script:Ui.Window.Activate() | Out-Null; Open-RunSession $script:LastNoticeRun -Outputs } })
+        $script:Tray.Add_MouseClick({ Invoke-ConsoleAction 'Show console' { $script:Ui.Window.Activate() | Out-Null; Show-RunsWindow } })
+    }
+    $script:LastNoticeRun = $Run
+    $script:Tray.Visible = $true
+    $icon = if ($Run.Status -eq 'succeeded') { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning }
+    $script:Tray.ShowBalloonTip(10000, $n.Title, $n.Text, $icon)
+}
+
 function Show-SessionWindow {
-    param([object]$Row)
+    param([object]$Row, [switch]$Outputs)
     if (-not $Row) { Set-ConsoleStatus 'Select a session first.'; return }
     Write-ConsoleLog "Opening session $($Row.SessionId)"
     $win = New-ConsoleWindow $script:SessionXaml
@@ -3501,7 +3772,7 @@ function Show-SessionWindow {
     $win.Owner = $script:Ui.Window
     $win.Title = "Session $($Row.SessionId)"
     $d.Heading.Text = "Session $($Row.SessionId)"
-    $d.SubHeading.Text = "Started $($Row.Started) UTC, $($Row.Minutes) minutes. $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' }) Agents: $($Row.Agents)."
+    $d.SubHeading.Text = "Started $($Row.Started) UTC$(if ("$($Row.Minutes)") { ", $($Row.Minutes) minutes" }). $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' })$(if ("$($Row.Agents)") { " Agents: $($Row.Agents)." } elseif ("$($Row.Playbook)") { " Playbook: $($Row.Playbook)." })"
     $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
     $d.Defender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" } })
@@ -3539,7 +3810,13 @@ function Show-SessionWindow {
     $d.TranscriptGrid.Add_SelectionChanged({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.TranscriptGrid.SelectedItem; $x.MessageText.Text = if ($r) { "$($r.Content)" } else { '' } })
     $d.ExportTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Export transcript' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Transcript -Name "transcript-$($x.SessionId).csv" } })
     $d.LoadTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Load transcript' { Start-TranscriptLoad ([Windows.Window]::GetWindow($s).Tag) } })
+    $d.OutputCount.Text = 'The summary and files the session produced. Loading saves them under the console data folder and shows text outputs here.'
+    $d.LoadOutputs.Add_Click({ param($s) Invoke-ConsoleAction 'Load outputs' { Start-OutputLoad ([Windows.Window]::GetWindow($s).Tag) } })
+    $d.OutputGrid.Add_SelectionChanged({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.OutputGrid.SelectedItem; $x.OutputText.Text = if ($r) { "$($r.Text)" } else { '' } })
+    $d.OpenOutput.Add_Click({ param($s) Invoke-ConsoleAction 'Open output' { $r = [Windows.Window]::GetWindow($s).Tag.OutputGrid.SelectedItem; if ($r -and $r.Path -and (Test-Path -LiteralPath $r.Path)) { Start-Process -FilePath $r.Path } else { Set-ConsoleStatus 'Choose a loaded output first.' } } })
+    $d.OutputFolder.Add_Click({ param($s) Invoke-ConsoleAction 'Open outputs folder' { $r = @([Windows.Window]::GetWindow($s).Tag.OutputGrid.ItemsSource | Where-Object Path)[0]; if ($r) { Start-Process explorer.exe "/select,`"$($r.Path)`"" } else { Set-ConsoleStatus 'Load the outputs first.' } } })
     $win.Show()
+    if ($Outputs) { $d.OutputsTab.IsSelected = $true; Start-OutputLoad $d }
 
     $days = [Math]::Min(30, [Math]::Max(1, [int][Math]::Ceiling(((Get-Date).ToUniversalTime() - ([datetime]"$($Row.Started)").ToUniversalTime()).TotalDays) + 1))
     $d.TimelineCount.Text = 'Loading the timeline...'
@@ -3763,6 +4040,14 @@ function Show-Console {
     $script:Ui.PlaybookSessions.Add_Click({ Invoke-ConsoleAction 'Playbook sessions' { Open-PlaybookSessions } })
     $script:Ui.PlaybookOpen.Add_Click({ Invoke-ConsoleAction 'Open playbook in Defender' { $r = $script:Ui.PlaybookGrid.SelectedItem; if ($r -and $r.PortalLink) { Open-Url $r.PortalLink } } })
     $script:Ui.PlaybookExport.Add_Click({ Invoke-ConsoleAction 'Export playbooks' { Save-GridRows -Rows (Get-GridRows $script:Ui.PlaybookGrid) -Name 'perception-playbooks.csv' } })
+    $script:Runs = @(Read-RunList -TenantId "$($Context.TenantId)".ToLowerInvariant())
+    $script:RunPollBusy = $false
+    $script:Ui.RunsButton.Add_Click({ Invoke-ConsoleAction 'Runs' { Show-RunsWindow } })
+    Update-RunsView
+    $runTimer = New-Object Windows.Threading.DispatcherTimer
+    $runTimer.Interval = [TimeSpan]::FromSeconds(30)
+    $runTimer.Add_Tick({ Start-RunPoll })
+    $runTimer.Start()
     $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows (Get-GridRows $script:Ui.SessionGrid) -Name 'perception-sessions.csv' } })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
@@ -3781,11 +4066,14 @@ function Show-Console {
                 Update-TenantPicker
             }
             Start-ConsoleRefresh; Start-CoverageCheck
+            Start-RunPoll
         })
+    $win.Add_Closed({ if ($script:Tray) { $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:Tray = $null } })
     $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { Stop-Job -Job $w.Job -ErrorAction SilentlyContinue; Remove-Job -Job $w.Job -Force -ErrorAction SilentlyContinue } })
     if ($script:UpdateAvailable) { Set-ConsoleStatus "This copy is not the latest version. Get the latest: $script:LatestPage" }
     $null = $win.ShowDialog()
     $timer.Stop()
+    $runTimer.Stop()
 }
 
 if ($script:LoadOnly) { return }

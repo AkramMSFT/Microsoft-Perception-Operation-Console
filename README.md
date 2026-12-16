@@ -120,6 +120,13 @@ Without `-AllowRun` the console stays read-only and has no way to start anything
 
 `-Collect`, `-Session` and the session transcript never start or stop anything, in any mode.
 
+### After a run
+
+- **Runs** at the top of the console lists the sessions started from it in this tenant in the last seven days, with each one's status and number of outputs. While the console is open it checks every running session every 30 seconds.
+- When a session finishes, a Windows notification names the playbook, the outcome and the number of outputs. Click it, or **Open results** in Runs, to open the session window on its **Outputs** tab.
+- **Outputs** lists the summary and files the session produced, saves them under `%LOCALAPPDATA%\Perception-Operation-Console\outputs\<session id>`, and shows text outputs in the window. **Open file** opens one in its usual app. The agents' full findings and every step are in the **Transcript** tab.
+- Outputs can be read for any session from its window, with or without Run mode. Runs are kept in `runs.json` in the same folder: ids, playbook, the input shown at the start and status, never output content. A run still going when the console closes is checked again when it opens.
+
 ## Several tenants
 
 Perception works inside one tenant, and so does each evidence pack. For an organisation that runs several tenants, `tools/Invoke-MultiTenantCollect.ps1` collects from each tenant in turn and merges the packs into one view:

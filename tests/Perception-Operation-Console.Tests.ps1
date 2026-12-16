@@ -467,7 +467,7 @@ Describe 'Console data' {
 
 Describe 'Console windows' {
     It 'defines well-formed windows once the styles are in' {
-        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml, $script:TenantXaml) {
+        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml, $script:TenantXaml, $script:RunsXaml) {
             { [xml]($x.Replace('STYLES', $script:ConsoleStyles)) } | Should -Not -Throw
         }
     }
@@ -1038,5 +1038,70 @@ Describe 'Run mode' {
         $writes = [regex]::Matches($code, "Invoke-Graph -Method '(POST|PATCH|PUT|DELETE)'[^\r\n]*") | ForEach-Object { $_.Value }
         @($writes | Where-Object { $_ -notmatch '\$batchUri|/\$batch|auditLog/queries|getByIds|/agenticSecurity/sessions"' }).Count | Should -Be 0
         @($writes | Where-Object { $_ -match '/agenticSecurity/sessions' }).Count | Should -Be 1
+    }
+}
+
+Describe 'Runs' {
+    BeforeEach {
+        $script:DataRoot = Join-Path $TestDrive ([guid]::NewGuid())
+        $script:S1 = '11111111-2222-3333-4444-555555555555'
+        $script:S2 = '66666666-2222-3333-4444-555555555555'
+    }
+    It 'keeps runs per tenant for seven days, with no other tenant lost' {
+        $now = (Get-Date).ToUniversalTime()
+        $a = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S1; TenantId = 'T-A'; Playbook = 'Triage'; Status = 'running'; StartedUtc = $now.ToString('yyyy-MM-ddTHH:mm:ssZ') })
+        $old = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S2; TenantId = 't-a'; Playbook = 'Old'; Status = 'succeeded'; StartedUtc = $now.AddDays(-9).ToString('yyyy-MM-ddTHH:mm:ssZ') })
+        $b = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S2; TenantId = 't-b'; Playbook = 'Other'; Status = 'running'; StartedUtc = $now.ToString('yyyy-MM-ddTHH:mm:ssZ') })
+        Save-RunList -Runs @($b) -TenantId 't-b'
+        Save-RunList -Runs @($a, $old) -TenantId 't-a'
+        $mine = @(Read-RunList -TenantId 'T-A')
+        $mine.Count | Should -Be 1
+        $mine[0].Playbook | Should -Be 'Triage'
+        $mine[0].StartedUtc | Should -Match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$'
+        @(Read-RunList -TenantId 't-b').Count | Should -Be 1
+        Get-Content -Raw (Get-RunListPath) | Should -Not -Match 'token'
+    }
+    It 'reports a run once, when it finishes' {
+        $r = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S1; TenantId = 't'; Playbook = 'Triage'; Status = 'notStarted' })
+        $m = Merge-RunStates -Runs @($r) -States @([pscustomobject]@{ SessionId = $script:S1; Status = 'running'; Detail = ''; Outputs = ''; Error = '' })
+        @($m.Finished).Count | Should -Be 0
+        $m = Merge-RunStates -Runs $m.Runs -States @([pscustomobject]@{ SessionId = $script:S1.ToUpperInvariant(); Status = 'succeeded'; Detail = ''; Outputs = '2'; Error = '' })
+        @($m.Finished).Count | Should -Be 1
+        $m.Runs[0].FinishedUtc | Should -Not -BeNullOrEmpty
+        @((Merge-RunStates -Runs $m.Runs -States @([pscustomobject]@{ SessionId = $script:S1; Status = 'succeeded'; Outputs = '2'; Error = '' })).Finished).Count | Should -Be 0
+        $fresh = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S1; TenantId = 't'; Status = 'running' })
+        $e = Merge-RunStates -Runs @($fresh) -States @([pscustomobject]@{ SessionId = $script:S1; Status = ''; Error = 'Forbidden' })
+        $e.Runs[0].Status | Should -Be 'running'
+    }
+    It 'words the notification by outcome' {
+        $n = Get-RunNotice ([pscustomobject]@{ Playbook = 'Triage an alert'; Status = 'succeeded'; Outputs = '1'; Detail = '' })
+        $n.Title | Should -Be 'Perception session finished'
+        $n.Text | Should -BeLike 'Triage an alert: succeeded, 1 output.*'
+        (Get-RunNotice ([pscustomobject]@{ Playbook = 'X'; Status = 'failed'; Outputs = ''; Detail = 'Agent timed out' })).Text | Should -BeLike '*failed, no outputs yet. Agent timed out*'
+    }
+    It 'reads the status of each run and counts outputs only when finished' {
+        Mock Invoke-Graph { if ($Uri -like "*$($script:S1)*") { [pscustomobject]@{ status = 'succeeded'; statusDetail = '' } } else { [pscustomobject]@{ status = 'running'; statusDetail = 'Waiting' } } }
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'o1' }, [pscustomobject]@{ id = 'o2' }) }
+        $states = @(Get-RunStates -SessionIds @($script:S1, $script:S2, 'not-a-guid'))
+        $states.Count | Should -Be 2
+        $states[0].Outputs | Should -Be '2'
+        $states[1].Outputs | Should -Be ''
+        Should -Invoke Get-GraphAll -Times 1 -Exactly
+    }
+    It 'saves outputs under the data folder and shows text ones' {
+        $script:MissingScopes = @()
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'o1'; kind = 'summary' }, [pscustomobject]@{ id = 'o2'; kind = 'artifact' }) }
+        Mock Save-SessionOutput {
+            $null = New-Item -ItemType Directory -Force -Path $Folder
+            $path = Join-Path $Folder "$BaseName$(if ($BaseName -like '*summary') { '.md' } else { '.pdf' })"
+            [IO.File]::WriteAllText($path, $(if ($BaseName -like '*summary') { '# Findings' } else { '%PDF-1.7' }))
+            [pscustomobject]@{ Path = $path; ContentType = 'x'; Bytes = 10 }
+        }
+        $rows = @(Get-SessionOutputs -SessionId $script:S1)
+        $rows.Count | Should -Be 2
+        $rows[0].Text | Should -Be '# Findings'
+        $rows[0].Path | Should -BeLike "$($script:DataRoot)*outputs*$($script:S1)*01-summary.md"
+        $rows[1].Text | Should -BeLike 'A .pdf file*Open file*'
+        { Get-SessionOutputs -SessionId '..\x' } | Should -Throw '*Not a session id*'
     }
 }

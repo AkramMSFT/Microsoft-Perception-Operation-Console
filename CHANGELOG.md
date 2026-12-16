@@ -4,6 +4,11 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 
 ## 2026-12-16
 
+### New features
+
+- **Runs.** The console follows every session started from it: **Runs** at the top lists them with their status and outputs, each running session is checked every 30 seconds, and a Windows notification says when one finishes.
+- **Outputs tab** in the session window: the summary and files a session produced, saved locally and shown in the window, for any session.
+
 ### Changes
 
 - The tool is now the **Microsoft Perception Operation Console**, to fit the operations it supports beside auditing. The script is `Perception-Operation-Console.ps1`; `Start-Console.cmd` starts it as before.
