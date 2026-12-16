@@ -2,8 +2,8 @@
 setlocal
 rem Windows blocks scripts downloaded from the internet, and a script cannot unblock itself.
 rem This unblocks the files in the tool's folder and opens the console. The execution policy stays as it is.
-if not exist "%~dp0Perception-Audit-Console.ps1" (
-    echo Perception-Audit-Console.ps1 is not next to this file. Extract the whole ZIP, then start this file from the extracted folder.
+if not exist "%~dp0Perception-Operation-Console.ps1" (
+    echo Perception-Operation-Console.ps1 is not next to this file. Extract the whole ZIP, then start this file from the extracted folder.
     pause
     exit /b 1
 )
@@ -16,5 +16,5 @@ if errorlevel 1 (
 )
 set "PAC_FOLDER=%~dp0"
 pwsh -NoProfile -Command "Get-ChildItem -LiteralPath $env:PAC_FOLDER -Recurse -File | Unblock-File"
-pwsh -NoProfile -STA -File "%~dp0Perception-Audit-Console.ps1" -Gui %*
+pwsh -NoProfile -STA -File "%~dp0Perception-Operation-Console.ps1" -Gui %*
 if errorlevel 1 pause

@@ -1,4 +1,4 @@
-# Perception Audit Console: design
+# Microsoft Perception Operation Console: design
 
 Status: draft for review, 2026-11-26.
 
@@ -16,13 +16,13 @@ Audience: SOC leads, security auditors, and compliance teams who review Percepti
 | Session first | Every view can be narrowed to one session, and every record shows the session it belongs to, or how it was tied to it (session id, or agent and time window). |
 | Say where it came from | Every row carries its source, and every view says which sources were unavailable and why. A missing source never fails the whole view. |
 | Honest coverage | Data that exists only in the portal (Insights dashboards, approval history in the session chat) is listed as a known gap, not implied. |
-| Local by default | Transcripts and exports stay on the machine under `%LOCALAPPDATA%\Perception-Audit-Console`. Nothing about the tenant leaves it except calls to Microsoft services. |
+| Local by default | Transcripts and exports stay on the machine under `%LOCALAPPDATA%\Perception-Operation-Console`. Nothing about the tenant leaves it except calls to Microsoft services. |
 
 ## Shape, following Agent 365 Bulk Actions
 
 | Element | Choice |
 |---|---|
-| Runtime | PowerShell 7, one script `Perception-Audit-Console.ps1` |
+| Runtime | PowerShell 7, one script `Perception-Operation-Console.ps1` |
 | Modes | Command line for scheduled and scripted use (`-Collect`, `-Session <id>`, `-Export`), and `-Gui` for the desktop console |
 | Console | WPF from XAML in the script, same layout and theme as Bulk Actions: left navigation, one page at a time, top bar with the signed-in account and scope |
 | Launcher | `Start-Console.cmd`: unblocks the extracted files, checks for PowerShell 7, starts `-Gui` |
@@ -84,6 +84,6 @@ Starting, approving, or stopping sessions; changing agents, playbooks, automatio
 
 | Decision | Options |
 |---|---|
-| Name and repository | `Microsoft-Perception-Auditing-Toolkit` on GitHub, public; the tool is the Perception Audit Console |
+| Name and repository | `Microsoft-Perception-Operation-Console` on GitHub, public; the tool is the Microsoft Perception Operation Console, named Perception Audit Console (repository Microsoft-Perception-Auditing-Toolkit) until 2026-12-16 |
 | Transcript storage | Kept only in exports the user chooses (proposed), or cached locally for faster reopening |
 | Unattended runs | Delegated only for now (proposed), or app-only once tested |

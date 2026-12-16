@@ -1,8 +1,10 @@
-# Microsoft Perception Auditing Toolkit
+# Microsoft Perception Operation Console
 
 Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack: who started each session, what the agents did, which tools and MCP servers they called, what they read through Microsoft Graph, which policies they changed, how they signed in, what was set up, and the work behind Perception consumption.
 
 The tool is read-only by default: it changes nothing in the tenant. The one exception is the console's opt-in [Run mode](#run-mode), which can start Perception sessions from playbooks only when you launch it with `-AllowRun`.
+
+What changed and when: [CHANGELOG.md](CHANGELOG.md).
 
 ## Contents
 
@@ -47,11 +49,11 @@ Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downlo
 | Changes | Whether each agent only read or also changed something, the actions agents submitted or decided and the Web App Pen Test plans they recorded as approved, with who decided them and whether they changed Azure, changes made by agents in Entra, Conditional Access, PIM and Intune, Conditional Access policies agents created, changed or deleted, agent setup and role changes, and who set up the Perception pay-as-you-go entitlement or changed Azure budgets | Choose the view and an agent, search, export |
 | Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
 
-The console works in one tenant at a time, named in the title bar and in **Tenant** at the top. The list holds the tenants signed in to on this computer; choose one, or **Add tenant...** to type a tenant id or domain. The console then asks to confirm, closes, and opens again for that tenant, so nothing from one tenant is shown beside another's, and work in progress is stopped. A tenant signed in to before opens without a new sign-in; otherwise sign in in the window that opens, with an account that has access there. Run mode and `-DeviceCode` carry over; a console started with `-ClientId` opens other tenants with Microsoft Graph Command Line Tools. The list is kept in `%LOCALAPPDATA%\Perception-Audit-Console\tenants.json`: each tenant's id, name, default domain, account and when it was last used, and no tokens.
+The console works in one tenant at a time, named in the title bar and in **Tenant** at the top. The list holds the tenants signed in to on this computer; choose one, or **Add tenant...** to type a tenant id or domain. The console then asks to confirm, closes, and opens again for that tenant, so nothing from one tenant is shown beside another's, and work in progress is stopped. A tenant signed in to before opens without a new sign-in; otherwise sign in in the window that opens, with an account that has access there. Run mode and `-DeviceCode` carry over; a console started with `-ClientId` opens other tenants with Microsoft Graph Command Line Tools. The list is kept in `%LOCALAPPDATA%\Perception-Operation-Console\tenants.json`: each tenant's id, name, default domain, account and when it was last used, and no tokens.
 
 Session inputs that hold sign-in details or request headers (the Web App Pen Test Agent's `authentication` and `customHeader`), and any input value that reads like a credential, are shown and saved as `[masked]`. On the objects view, names the Defender exposure graph does not have are read from Microsoft Graph when you can read the directory; the NameSource column says which. Select a column header to sort by it, and select it again to reverse the order. Numbers sort by value and blanks stay last; the sort holds while you search, change the agent or refresh, and an export keeps the order shown.
 
-Every action and piece of work is written to `%LOCALAPPDATA%\Perception-Audit-Console\logs\console-<date>.log` (labels, counts and errors, no tenant data beyond them); an action that fails says why in a message box. Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
+Every action and piece of work is written to `%LOCALAPPDATA%\Perception-Operation-Console\logs\console-<date>.log` (labels, counts and errors, no tenant data beyond them); an action that fails says why in a message box. Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
 
 ## Requirements
 
@@ -66,16 +68,16 @@ Download the ZIP of `main`, extract it, and in that folder:
 
 ```powershell
 # Sign in once (a window, or a device code where no window can be shown)
-pwsh -File .\Perception-Audit-Console.ps1 -SignIn -TenantId <tenant id or domain>
+pwsh -File .\Perception-Operation-Console.ps1 -SignIn -TenantId <tenant id or domain>
 
 # The last 7 days, with each session's output files, as a ZIP
-pwsh -File .\Perception-Audit-Console.ps1 -Collect -Days 7 -DownloadOutputs -Zip -TenantId <tenant id or domain>
+pwsh -File .\Perception-Operation-Console.ps1 -Collect -Days 7 -DownloadOutputs -Zip -TenantId <tenant id or domain>
 
 # One session: the id in the portal address /perception/session/<id>
-pwsh -File .\Perception-Audit-Console.ps1 -Session <session id> -TenantId <tenant id or domain>
+pwsh -File .\Perception-Operation-Console.ps1 -Session <session id> -TenantId <tenant id or domain>
 ```
 
-Packs are written under `%LOCALAPPDATA%\Perception-Audit-Console\packs` unless `-OutDir` is given. A pack holds tenant data: keep it where your evidence handling rules allow.
+Packs are written under `%LOCALAPPDATA%\Perception-Operation-Console\packs` unless `-OutDir` is given. A pack holds tenant data: keep it where your evidence handling rules allow.
 
 Once a day the tool asks GitHub whether a newer copy exists and prints a notice when one does. It sends nothing about the tenant. `PERCEPTION_AUDIT_NO_UPDATE_CHECK=1` turns the check off.
 

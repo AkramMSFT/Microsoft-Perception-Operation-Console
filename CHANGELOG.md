@@ -1,0 +1,106 @@
+# Changelog
+
+What changed in the Microsoft Perception Operation Console, newest first. The tool has no version numbers: `main` is always the latest, and each entry is dated.
+
+## 2026-12-16
+
+### Changes
+
+- The tool is now the **Microsoft Perception Operation Console**, to fit the operations it supports beside auditing. The script is `Perception-Operation-Console.ps1`; `Start-Console.cmd` starts it as before.
+- Saved tenants, logs and evidence packs move from `%LOCALAPPDATA%\Perception-Audit-Console` to `%LOCALAPPDATA%\Perception-Operation-Console` the first time the new copy runs.
+- `Perception-Audit-Console.ps1` stays as a small file that starts the renamed script, so commands and shortcuts that use the old name keep working.
+- The repository is now `Microsoft-Perception-Operation-Console`. GitHub sends the old address there, so existing links and update checks keep working.
+- This changelog.
+
+## 2026-12-15
+
+### New features
+
+- **Tenant picker.** The console names its tenant in the title bar and in **Tenant** at the top. Choose another tenant signed in to on this computer, or **Add tenant...** to type a tenant id or domain; the console asks to confirm and opens again for that tenant, keeping Run mode and device code sign-in.
+- **Azure playbooks in Run mode.** **Identify attack paths** and **Assess identity risks** can be started from the console. Azure subscriptions and user-assigned managed identities are listed from Azure Resource Manager after a browser sign-in, as the Defender portal lists them, and a managed identity is sent with its subscription.
+- **Several tenants.** `tools/Invoke-MultiTenantCollect.ps1` collects an evidence pack in each tenant with its own sign-in and merges the packs into one view: one file per source with Tenant and TenantId columns, each tenant's status and pack integrity, and SHA-256 hashes. `-Pack` merges packs collected elsewhere without signing in.
+- **Run mode.** Off by default and turned on with `-AllowRun`: start Perception sessions from blue team playbooks, with recent alerts, incidents and threat intelligence articles to choose from, every input checked, and a confirmation before each start. Collect, Session and the transcript stay read-only.
+
+### Changes
+
+- The Run window's lists are searchable, every input field is labelled, and every list loads as soon as the playbook is chosen.
+- Incidents in the Run window are named "Incident <id>: <title>".
+- Playbooks that test a web application show why they are started in the portal, with an **Open in Defender** button.
+- The Run confirmation names the playbook, the inputs, the account and the tenant.
+
+### Bug fixes
+
+- A value typed for one playbook no longer carries over to the next, which kept playbooks with no input from starting.
+- Threat intelligence articles list in full: the console asks for `ThreatIntelligence.Read.All`.
+
+## 2026-12-10
+
+### New features
+
+- Works in any tenant and keeps the saved sign-in of each tenant beside the others.
+- **Calls...** on All tool calls per agent, or a double-click on a row, lists each call behind it with its session.
+- Perception billing setup and Azure budget changes, as a Changes view and an evidence pack file.
+
+### Changes
+
+- Agent users are found from their sign-ins until IdentityInfo lists them, internal agent names map to their usual names, and every agent on the Perception platform is included.
+- The update check and the README point to the renamed repository.
+
+### Bug fixes
+
+- Sessions older than a week are no longer missed: they are read in windows of at most seven days.
+- Moving to another tenant no longer fails every request after sign-in.
+- The coverage check reads the session count correctly.
+- The audit search for tool runs is skipped, not failed, when no agent user is known yet.
+
+## 2026-12-06
+
+### New features
+
+- Web App Pen Test plan approvals in the action decisions view, and every approval request in the session window with the reply, the decision and who gave it.
+
+## 2026-12-01
+
+### Changes
+
+- The Hunting page is removed; the query library has its own repository. The console keeps the queries its pages and the evidence pack use.
+
+## 2026-11-30
+
+### New features
+
+- Action decisions and approvals view: actions agents reviewed, submitted or decided, the likely approver, who decided, and whether the decision went on to change Azure.
+
+### Changes
+
+- The Conditional Access view shows only changes made by agents.
+- The README and query notes are tenant-neutral.
+
+### Bug fixes
+
+- One-item lists show without quotes, and people are no longer counted twice.
+- Row counts have their own line, and a long account name no longer overlaps the header.
+
+## 2026-11-27
+
+### New features
+
+- Agents, Activity and Changes pages, with every tool call per agent, failed tool calls with the object each was about, and every object each agent touched through Microsoft Graph.
+- What each agent worked on: incidents, alerts, threat intelligence, devices, files, IP addresses, users, emails and directory objects, by name.
+- Risk indicators per agent.
+- Playbooks page: every Perception playbook with its agents, inputs and sessions in the period.
+- Sort any grid by clicking a column header.
+
+### Changes
+
+- Session inputs that carry sign-in details, request headers or anything that reads like a credential are shown and saved as `[masked]`.
+
+## 2026-11-26
+
+### New features
+
+- Read-only collector (`-Collect`, `-Session`, `-SignIn`) that builds an evidence pack: a CSV per source, a manifest with the status and SHA-256 of every file, and a summary.
+- Consumption from observability records and agent outcomes, with an optional rate card for an estimated cost.
+- Desktop console (`Start-Console.cmd`) with Home, Sessions and Coverage pages and a session window.
+- Session transcript from the Perception MCP server, read-only, in the session window and the evidence pack.
+- A log of every action and piece of work the console runs.

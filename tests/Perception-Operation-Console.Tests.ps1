@@ -3,7 +3,7 @@ BeforeAll {
     function Get-MgContext { [pscustomobject]@{ Account = 'tester@contoso.com'; TenantId = '00000000-0000-0000-0000-000000000000' } }
     function Invoke-MgGraphRequest { throw 'Tests must mock Graph calls.' }
 
-    . (Join-Path $PSScriptRoot '..\Perception-Audit-Console.ps1')
+    . (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
 }
 
 Describe 'Bundled queries' {
@@ -472,7 +472,7 @@ Describe 'Console windows' {
         }
     }
     It 'names every element the code uses' {
-        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Audit-Console.ps1')
+        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
         $main = [regex]::Matches($script:MainXaml, 'x:Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
         $used = [regex]::Matches($code, '\$script:Ui\.(\w+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique | Where-Object { $_ -ne 'Window' }
         foreach ($u in $used) { $main | Should -Contain $u }
@@ -859,7 +859,7 @@ Describe 'Tenants' {
     It 'opens the console again for the tenant through Start-Console.cmd, keeping Run mode and the device code' {
         $folder = Join-Path $TestDrive 'tool'
         $null = New-Item -ItemType Directory -Force -Path $folder
-        $script = Join-Path $folder 'Perception-Audit-Console.ps1'
+        $script = Join-Path $folder 'Perception-Operation-Console.ps1'
         Set-Content -LiteralPath (Join-Path $folder 'Start-Console.cmd') -Value '@echo off'
         $c = Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -AllowRun -DeviceCode -ScriptPath $script
         $c.FilePath | Should -Be (Join-Path $folder 'Start-Console.cmd')
@@ -867,7 +867,7 @@ Describe 'Tenants' {
         (Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -ScriptPath $script).ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com'
     }
     It 'falls back to PowerShell with -Gui where there is no Start-Console.cmd, and refuses a bad tenant' {
-        $script = Join-Path $TestDrive 'other folder/Perception-Audit-Console.ps1'
+        $script = Join-Path $TestDrive 'other folder/Perception-Operation-Console.ps1'
         $c = Get-SwitchCommand -Tenant '11111111-1111-1111-1111-111111111111' -ScriptPath $script
         $c.ArgumentList | Should -BeLike "-NoProfile -STA -File `"$script`" -Gui -TenantId 11111111-1111-1111-1111-111111111111"
         { Get-SwitchCommand -Tenant 'a.com & calc' -ScriptPath $script } | Should -Throw '*Not a tenant*'
@@ -1034,7 +1034,7 @@ Describe 'Run mode' {
         $r.Note | Should -BeLike '*need*recent sessions*'
     }
     It 'keeps every other write out of the console' {
-        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Audit-Console.ps1')
+        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
         $writes = [regex]::Matches($code, "Invoke-Graph -Method '(POST|PATCH|PUT|DELETE)'[^\r\n]*") | ForEach-Object { $_.Value }
         @($writes | Where-Object { $_ -notmatch '\$batchUri|/\$batch|auditLog/queries|getByIds|/agenticSecurity/sessions"' }).Count | Should -Be 0
         @($writes | Where-Object { $_ -match '/agenticSecurity/sessions' }).Count | Should -Be 1

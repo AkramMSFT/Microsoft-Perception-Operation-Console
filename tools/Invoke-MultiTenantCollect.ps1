@@ -60,8 +60,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Console = Join-Path (Split-Path $PSScriptRoot -Parent) 'Perception-Audit-Console.ps1'
-$script:DataRoot = Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME '.local/share' }) 'Perception-Audit-Console'
+$script:Console = Join-Path (Split-Path $PSScriptRoot -Parent) 'Perception-Operation-Console.ps1'
+$script:DataRoot = Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME '.local/share' }) 'Perception-Operation-Console'
+$oldDataRoot = Join-Path (Split-Path -Parent $script:DataRoot) 'Perception-Audit-Console'
+if ((Test-Path -LiteralPath $oldDataRoot) -and -not (Test-Path -LiteralPath $script:DataRoot)) {
+    try { Move-Item -LiteralPath $oldDataRoot -Destination $script:DataRoot -ErrorAction Stop } catch { Write-Verbose $_.Exception.Message }
+}
 
 # A tenant label or other text that a spreadsheet could read as a formula is written as text.
 function Protect-Cell {
@@ -201,7 +205,7 @@ function Merge-TenantPacks {
     $tenantRows | ForEach-Object { $_.Tenant = Protect-Cell $_.Tenant; $_ } | Export-Csv -LiteralPath (Join-Path $OutDir 'tenants.csv') -Encoding utf8
     Merge-PackCsv -Packs $Packs -OutDir $OutDir
     $manifest = [ordered]@{
-        tool       = 'Perception Audit Console'
+        tool       = 'Microsoft Perception Operation Console'
         mode       = 'MultiTenant'
         createdUtc = (Get-Date).ToUniversalTime().ToString('o')
         tenants    = @($Packs | ForEach-Object {
