@@ -1255,6 +1255,34 @@ function Initialize-Msal {
     Add-Type -Path (Join-Path $module.ModuleBase 'Dependencies/Core/Microsoft.Identity.Client.dll')
 }
 
+# The sign-ins for the MCP server and Azure are saved in a file that Windows encrypts for the signed-in Windows user, so they are
+# asked for once and then refreshed without a browser page, across pieces of work and console restarts, until the refresh expires.
+function Get-SignInCachePath {
+    Join-Path $script:DataRoot 'signin'
+}
+
+function Register-SignInCache {
+    param([object]$App)
+    if (-not ('Microsoft.Identity.Client.Extensions.Msal.MsalCacheHelper' -as [type])) {
+        $module = Get-Module Microsoft.Graph.Authentication
+        if (-not $module) { $module = Get-Module -ListAvailable Microsoft.Graph.Authentication | Sort-Object Version -Descending | Select-Object -First 1 }
+        $dll = Join-Path $module.ModuleBase 'Dependencies/Core/Microsoft.Identity.Client.Extensions.Msal.dll'
+        if (-not (Test-Path -LiteralPath $dll)) { return $false }
+        Add-Type -Path $dll
+    }
+    $folder = Get-SignInCachePath
+    $null = New-Item -ItemType Directory -Force -Path $folder
+    $properties = [Microsoft.Identity.Client.Extensions.Msal.StorageCreationPropertiesBuilder]::new('msal.cache', $folder).Build()
+    $helper = [Microsoft.Identity.Client.Extensions.Msal.MsalCacheHelper]::CreateAsync($properties).GetAwaiter().GetResult()
+    $helper.RegisterCache($App.UserTokenCache)
+    $true
+}
+
+function Clear-SignInCache {
+    $folder = Get-SignInCachePath
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # A delegated token from MSAL for a resource other than Microsoft Graph: a silent refresh first, then the Microsoft sign-in page in the
 # browser. The Graph module's sign-in cannot be reused for these: it holds Graph tokens only.
 function Get-DelegatedToken {
@@ -1263,11 +1291,14 @@ function Get-DelegatedToken {
     if (-not $script:MsalApps) { $script:MsalApps = @{} }
     $key = "$Client|$Tenant"
     if (-not $script:MsalApps.ContainsKey($key)) {
-        $script:MsalApps[$key] = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($Client).WithAuthority("https://login.microsoftonline.com/$Tenant").WithRedirectUri('http://localhost').Build()
+        $built = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($Client).WithAuthority("https://login.microsoftonline.com/$Tenant").WithRedirectUri('http://localhost').Build()
+        try { $null = Register-SignInCache -App $built } catch { Write-Verbose "The sign-in is kept for this session only: $($_.Exception.Message)" }
+        $script:MsalApps[$key] = $built
     }
     $app = $script:MsalApps[$key]
     $scopes = [string[]]@($Scope)
-    $account = @($app.GetAccountsAsync().GetAwaiter().GetResult()) | Select-Object -First 1
+    $accounts = @($app.GetAccountsAsync().GetAwaiter().GetResult())
+    $account = @($accounts | Where-Object { $LoginHint -and $_.Username -eq $LoginHint }) + $accounts | Select-Object -First 1
     if ($account) {
         try { return $app.AcquireTokenSilent($scopes, $account).ExecuteAsync().GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
     }
@@ -1909,8 +1940,8 @@ function Get-SessionTranscript {
 
 # A token for the transcript, as data the console can keep and hand to its background work.
 function Get-McpTokenInfo {
-    param([string]$Tenant)
-    $null = Get-PerceptionMcpToken -Tenant $Tenant
+    param([string]$Tenant, [string]$LoginHint)
+    $null = Get-PerceptionMcpToken -Tenant $Tenant -LoginHint $LoginHint
     $script:McpToken
 }
 
@@ -2506,6 +2537,7 @@ function Update-WorkStatus {
     if (-not $script:Ui) { return }
     $running = @($script:Work | ForEach-Object { $_.Label })
     $script:Ui.WorkText.Text = if ($running) { 'Working: ' + ($running -join ', ') } else { 'Ready' }
+    $script:Ui.WorkBar.Visibility = if ($running) { 'Visible' } else { 'Hidden' }
 }
 
 # Run what a button or double-click asks for. WPF swallows an error raised in a handler, so it is logged, shown in the status
@@ -2534,6 +2566,12 @@ $script:ConsoleStyles = @'
     <SolidColorBrush x:Key="Ink" Color="#1F2937"/>
     <SolidColorBrush x:Key="Muted" Color="#6B7280"/>
     <SolidColorBrush x:Key="Line" Color="#E5E7EB"/>
+    <SolidColorBrush x:Key="Accent" Color="#0F6CBD"/>
+    <SolidColorBrush x:Key="AccentSoft" Color="#EBF3FC"/>
+    <SolidColorBrush x:Key="Canvas" Color="#F3F4F6"/>
+    <SolidColorBrush x:Key="Side" Color="#FAFAFB"/>
+    <SolidColorBrush x:Key="Hover" Color="#ECEEF1"/>
+    <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
     <Style x:Key="Btn" TargetType="Button">
       <Setter Property="Foreground" Value="#1F2937"/><Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="#D1D5DB"/>
       <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,7"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
@@ -2556,21 +2594,85 @@ $script:ConsoleStyles = @'
     <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource Btn}">
       <Setter Property="Background" Value="#0F6CBD"/><Setter Property="BorderBrush" Value="#0F6CBD"/><Setter Property="Foreground" Value="White"/>
     </Style>
+    <Style x:Key="IconBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Padding" Value="9,7"/><Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Normal"/>
+    </Style>
     <Style x:Key="Nav" TargetType="RadioButton">
-      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="8,2"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="10,1"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
-            <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="14,9">
-              <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="#374151" FontWeight="SemiBold"/>
-            </Border>
+            <Grid>
+              <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="12,8">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock x:Name="ic" Text="{TemplateBinding Tag}" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="#4B5563" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                  <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="#374151" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="mark" Width="3" HorizontalAlignment="Left" Margin="0,8" CornerRadius="2" Background="{StaticResource Accent}" Visibility="Hidden"/>
+            </Grid>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#ECEEF1"/></Trigger>
-              <Trigger Property="IsChecked" Value="True"><Setter TargetName="bd" Property="Background" Value="White"/><Setter TargetName="tx" Property="Foreground" Value="#0F6CBD"/></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource Hover}"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{StaticResource AccentSoft}"/><Setter TargetName="mark" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="tx" Property="Foreground" Value="{StaticResource Accent}"/><Setter TargetName="ic" Property="Foreground" Value="{StaticResource Accent}"/>
+              </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
+    </Style>
+    <Style x:Key="NavButton" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="10,1"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="12,8"><ContentPresenter/></Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource Hover}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="NavGroup" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="22,16,0,4"/>
+    </Style>
+    <Style x:Key="PageTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="20"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Margin" Value="0,0,0,2"/>
+    </Style>
+    <Style x:Key="PageNote" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="Margin" Value="0,0,0,14"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="Hyperlink">
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/><Setter Property="TextDecorations" Value="{x:Null}"/><Setter Property="Cursor" Value="Help"/>
+      <Setter Property="ToolTipService.ShowDuration" Value="60000"/><Setter Property="ToolTipService.InitialShowDelay" Value="200"/>
+    </Style>
+    <Style TargetType="ToolTip"><Setter Property="MaxWidth" Value="480"/></Style>
+    <Style x:Key="CellText" TargetType="TextBlock">
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+      <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="ToolTip" Value="{x:Null}"/></Trigger></Style.Triggers>
+    </Style>
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="Background" Value="#F9FAFB"/><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Padding" Value="10,7"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="0,0,1,1"/>
+    </Style>
+    <Style TargetType="DataGridCell">
+      <Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="DataGridCell">
+            <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"><ContentPresenter VerticalAlignment="Center"/></Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#DCEBFA"/><Setter Property="Foreground" Value="{StaticResource Ink}"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="DataGridRow">
+      <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#F6F9FD"/></Trigger></Style.Triggers>
     </Style>
     <Style TargetType="TextBox"><Setter Property="Padding" Value="8,6"/><Setter Property="BorderBrush" Value="#D1D5DB"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
     <Style TargetType="ComboBox"><Setter Property="Padding" Value="8,5"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
@@ -2590,53 +2692,94 @@ $script:MainXaml = @'
 STYLES
   </Window.Resources>
   <DockPanel>
-    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="20,12">
+    <Border DockPanel.Dock="Left" Width="220" Background="{StaticResource Side}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
       <DockPanel>
+        <Border DockPanel.Dock="Top" Height="56" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="18,0">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Border Width="30" Height="30" CornerRadius="7" Background="{StaticResource Accent}" Margin="0,0,10,0">
+              <TextBlock Text="&#xE9D9;" FontFamily="{StaticResource Icons}" FontSize="15" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock Text="Microsoft Perception" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+              <TextBlock Text="Operation Console" FontSize="11" Foreground="{StaticResource Muted}"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="18,10">
+          <StackPanel>
+            <Border HorizontalAlignment="Left" Background="#E7F4E7" CornerRadius="9" Padding="7,1">
+              <StackPanel Orientation="Horizontal">
+                <Ellipse Width="7" Height="7" Fill="#107C10" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                <TextBlock Text="Signed in" FontSize="12" FontWeight="SemiBold" Foreground="#107C10"/>
+              </StackPanel>
+            </Border>
+            <TextBlock x:Name="Account" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+        </Border>
+        <StackPanel>
+          <TextBlock Text="OVERVIEW" Style="{StaticResource NavGroup}"/>
+          <RadioButton x:Name="NavHome" Content="Home" Tag="&#xE80F;" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
+          <TextBlock Text="INVESTIGATE" Style="{StaticResource NavGroup}"/>
+          <RadioButton x:Name="NavSessions" Content="Sessions" Tag="&#xE8FD;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <RadioButton x:Name="NavAgents" Content="Agents" Tag="&#xE99A;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <RadioButton x:Name="NavActivity" Content="Activity" Tag="&#xE9D2;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <RadioButton x:Name="NavChanges" Content="Changes" Tag="&#xE81C;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <TextBlock Text="OPERATE" Style="{StaticResource NavGroup}"/>
+          <RadioButton x:Name="NavPlaybooks" Content="Playbooks" Tag="&#xE768;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <Button x:Name="RunsButton" Style="{StaticResource NavButton}" Visibility="Collapsed" ToolTip="Sessions started from this console, with their status and results">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Left" Text="&#xE916;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="#4B5563" VerticalAlignment="Center" Margin="0,0,12,0"/>
+              <Border x:Name="RunsBadgeBox" DockPanel.Dock="Right" Background="{StaticResource AccentSoft}" CornerRadius="9" Padding="7,1" Visibility="Collapsed">
+                <TextBlock x:Name="RunsBadge" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/>
+              </Border>
+              <TextBlock Text="Runs" Foreground="#374151" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Button>
+          <TextBlock Text="HEALTH" Style="{StaticResource NavGroup}"/>
+          <RadioButton x:Name="NavCoverage" Content="Coverage" Tag="&#xEA18;" GroupName="nav" Style="{StaticResource Nav}"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Top" Height="56" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="20,0">
+      <DockPanel VerticalAlignment="Center">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Period" Foreground="#6B7280" VerticalAlignment="Center" Margin="0,0,8,0"/>
-          <ComboBox x:Name="Period" Width="120" Margin="0,0,12,0" SelectedIndex="1">
+          <TextBlock x:Name="UpdatedText" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+          <ComboBox x:Name="Period" Width="120" Margin="0,0,8,0" SelectedIndex="1" ToolTip="The period every page reads">
             <ComboBoxItem Content="Last 1 day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
           </ComboBox>
-          <Button x:Name="RunsButton" Content="Runs" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Sessions started from this console, with their status and results"/>
-          <Button x:Name="Refresh" Content="Refresh" Style="{StaticResource Btn}"/>
+          <Button x:Name="Refresh" Content="&#xE72C;" Style="{StaticResource IconBtn}" ToolTip="Refresh"/>
           <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
         </StackPanel>
-        <DockPanel VerticalAlignment="Center" Margin="0,0,16,0">
-          <TextBlock DockPanel.Dock="Left" Text="Microsoft Perception Operation Console" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-          <TextBlock DockPanel.Dock="Left" Text="Tenant" Foreground="#6B7280" VerticalAlignment="Center" Margin="20,2,8,0"/>
-          <ComboBox x:Name="TenantPick" DockPanel.Dock="Left" Width="280" Height="28" VerticalAlignment="Center" DisplayMemberPath="Label" ToolTip="The tenant this console works in. Choose another, or Add tenant..., to open the console for it."/>
-          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="12,4,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-        </DockPanel>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="&#xE774;" FontFamily="{StaticResource Icons}" FontSize="15" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <ComboBox x:Name="TenantPick" Width="300" Height="30" VerticalAlignment="Center" DisplayMemberPath="Label" ToolTip="The tenant this console works in. Choose another, or Add tenant..., to open the console for it."/>
+          <Border x:Name="RunModeBadge" Visibility="Collapsed" Background="#FFF4CE" CornerRadius="10" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="Run mode is on: the Playbooks page can start sessions, which are billed">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE768;" FontFamily="{StaticResource Icons}" FontSize="11" Foreground="#8A5300" VerticalAlignment="Center" Margin="0,0,5,0"/>
+              <TextBlock Text="Run mode" FontSize="12" FontWeight="SemiBold" Foreground="#8A5300"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
       </DockPanel>
     </Border>
-    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="20,6">
+    <ProgressBar x:Name="WorkBar" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Visibility="Hidden" Foreground="{StaticResource Accent}" Background="Transparent" BorderThickness="0"/>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="20,6">
       <DockPanel>
-        <TextBlock x:Name="WorkText" DockPanel.Dock="Right" Foreground="#6B7280"/>
-        <TextBlock x:Name="StatusText" Foreground="#6B7280" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="WorkText" DockPanel.Dock="Right" Foreground="{StaticResource Muted}"/>
+        <TextBlock x:Name="StatusText" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
-    </Border>
-    <Border DockPanel.Dock="Left" Width="200" Background="#F3F4F6" BorderBrush="#E5E7EB" BorderThickness="0,0,1,0" Padding="0,12">
-      <StackPanel>
-        <RadioButton x:Name="NavHome" Content="Home" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
-        <RadioButton x:Name="NavSessions" Content="Sessions" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavAgents" Content="Agents" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavPlaybooks" Content="Playbooks" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavActivity" Content="Activity" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavChanges" Content="Changes" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavCoverage" Content="Coverage" GroupName="nav" Style="{StaticResource Nav}"/>
-      </StackPanel>
     </Border>
     <Grid Margin="20,16,20,12">
       <DockPanel x:Name="PageHome">
-        <TextBlock DockPanel.Dock="Top" Text="Home" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What Perception agents did in the period, from Agent 365 observability, tool runs, sign-ins and audit records. Select a card to open the page behind it."/>
+        <TextBlock DockPanel.Dock="Top" Text="Home" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What Perception agents did in the period. Select a card to open the page behind it. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What Perception agents did in the period, from Agent 365 observability, tool runs, sign-ins and audit records. Select a card to open the page behind it."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <WrapPanel x:Name="Cards" DockPanel.Dock="Top" Margin="0,0,0,12"/>
-        <TextBlock DockPanel.Dock="Top" Text="Work per agent" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,4,0,8"/>
+        <TextBlock DockPanel.Dock="Top" Text="Work per agent" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,8"/>
         <DataGrid x:Name="AgentWork"/>
       </DockPanel>
       <DockPanel x:Name="PageSessions" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Sessions" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records. Double-click a session for its timeline, tools and evidence pack."/>
+        <TextBlock DockPanel.Dock="Top" Text="Sessions" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Every session in the period. Double-click a session for its timeline, tools and evidence pack. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records. Double-click a session for its timeline, tools and evidence pack."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="SessionPlaybooks" Content="Load playbooks" Style="{StaticResource Btn}"/>
@@ -2651,12 +2794,12 @@ STYLES
             </ComboBox>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="SessionCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
+        <TextBlock x:Name="SessionCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <DataGrid x:Name="SessionGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageAgents" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Agents" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/>
+        <TextBlock DockPanel.Dock="Top" Text="Agents" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Each Perception agent with its identity, risk and activity in the last 30 days. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="AgentActivity" Content="Its activity" Style="{StaticResource Btn}"/>
@@ -2668,13 +2811,13 @@ STYLES
             <TextBox x:Name="AgentSearch" Width="280" ToolTip="Search every column"/>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="AgentCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
+        <TextBlock x:Name="AgentCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <DataGrid x:Name="AgentDetail" DockPanel.Dock="Bottom" Height="240" Margin="0,10,0,0"/>
         <DataGrid x:Name="AgentGrid"/>
       </DockPanel>
       <DockPanel x:Name="PagePlaybooks" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Playbooks" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every Perception playbook with the agents it runs and the inputs it takes, and how many sessions in the period ran it, started by a person or automatically. Read from the Perception MCP server with its read tools only, after a sign-in in the browser; no hunting or audit record names the playbook."/>
+        <TextBlock DockPanel.Dock="Top" Text="Playbooks" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Every Perception playbook, the agents and inputs it takes, and how often it ran in the period. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Every Perception playbook with the agents it runs and the inputs it takes, and how many sessions in the period ran it, started by a person or automatically. Read from the Perception MCP server with its read tools only, after a sign-in in the browser; no hunting or audit record names the playbook."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="PlaybookRun" Content="Run playbook..." Style="{StaticResource BtnAccent}" Visibility="Collapsed"/>
@@ -2687,12 +2830,12 @@ STYLES
             <TextBox x:Name="PlaybookSearch" Width="280" ToolTip="Search every column, for example an agent name"/>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="PlaybookCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
+        <TextBlock x:Name="PlaybookCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <DataGrid x:Name="PlaybookGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageActivity" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Activity" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/>
+        <TextBlock DockPanel.Dock="Top" Text="Activity" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What the agents did in the period, one view at a time. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
           <Button x:Name="ActivityCalls" DockPanel.Dock="Right" Content="Calls..." Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Every call behind the selected row, with its session"/>
@@ -2702,16 +2845,16 @@ STYLES
             <TextBox x:Name="ActivitySearch" Width="240" ToolTip="Search every column"/>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="ActivityCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
-        <TextBlock x:Name="ActivityNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+        <TextBlock x:Name="ActivityCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
+        <TextBlock x:Name="ActivityNote" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
         <Border x:Name="ActivityEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
           <TextBlock x:Name="ActivityEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
         </Border>
         <DataGrid x:Name="ActivityGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageChanges" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Changes" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What changed in the tenant because of Perception agents: Entra, Conditional Access, PIM and Intune changes they made, the actions they submitted or decided, who decided them and whether they changed Azure, the Conditional Access policies they created, changed or deleted, and who set up agents and gave them roles."/>
+        <TextBlock DockPanel.Dock="Top" Text="Changes" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What changed in the tenant because of Perception agents. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What changed in the tenant because of Perception agents: Entra, Conditional Access, PIM and Intune changes they made, the actions they submitted or decided, who decided them and whether they changed Azure, the Conditional Access policies they created, changed or deleted, and who set up agents and gave them roles."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <Button x:Name="ChangesExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
           <StackPanel Orientation="Horizontal">
@@ -2720,18 +2863,18 @@ STYLES
             <TextBox x:Name="ChangesSearch" Width="240" ToolTip="Search every column"/>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="ChangesCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
-        <TextBlock x:Name="ChangesNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+        <TextBlock x:Name="ChangesCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
+        <TextBlock x:Name="ChangesNote" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
         <Border x:Name="ChangesEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
           <TextBlock x:Name="ChangesEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
         </Border>
         <DataGrid x:Name="ChangesGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageCoverage" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Coverage" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Which sources this sign-in can read, which records arrive, and what no API exposes."/>
+        <TextBlock DockPanel.Dock="Top" Text="Coverage" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}" Text="Which sources this sign-in can read, which records arrive, and what no API exposes."/>
         <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
-          <TextBlock Text="Not collected, because no API exposes it" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,6"/>
+          <TextBlock Text="Not collected, because no API exposes it" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,0,0,6"/>
           <ItemsControl x:Name="NotCollected"/>
         </StackPanel>
         <DataGrid x:Name="CoverageGrid"/>
@@ -2756,11 +2899,11 @@ STYLES
         <Button x:Name="Pack" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
       </StackPanel>
       <StackPanel>
-        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-        <TextBlock x:Name="SubHeading" Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+        <TextBlock x:Name="SubHeading" Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
       </StackPanel>
     </DockPanel>
-    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <TabControl x:Name="Tabs" Background="White">
       <TabItem Header="Summary"><DataGrid x:Name="SummaryGrid" Margin="8"/></TabItem>
       <TabItem x:Name="OutputsTab" Header="Outputs">
@@ -2771,7 +2914,7 @@ STYLES
               <Button x:Name="OpenOutput" Content="Open file" Style="{StaticResource Btn}"/>
               <Button x:Name="OutputFolder" Content="Open folder" Style="{StaticResource Btn}" Margin="0"/>
             </StackPanel>
-            <TextBlock x:Name="OutputCount" Foreground="#6B7280" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            <TextBlock x:Name="OutputCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" TextWrapping="Wrap"/>
           </DockPanel>
           <DataGrid x:Name="OutputGrid" DockPanel.Dock="Top" Height="130"/>
           <TextBox x:Name="OutputText" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
@@ -2782,7 +2925,7 @@ STYLES
           <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
             <TextBox x:Name="TimelineSearch" Width="280" Margin="0,0,10,0" ToolTip="Search every column"/>
             <ComboBox x:Name="TimelineSource" Width="260"/>
-            <TextBlock x:Name="TimelineCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+            <TextBlock x:Name="TimelineCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
           <DataGrid x:Name="TimelineGrid"/>
         </DockPanel>
@@ -2799,7 +2942,7 @@ STYLES
               <TextBox x:Name="TranscriptSearch" Width="260" Margin="0,0,10,0" ToolTip="Search every column"/>
               <ComboBox x:Name="TranscriptType" Width="180" Margin="0,0,10,0"/>
               <CheckBox x:Name="HideUsage" Content="Hide usage markers" IsChecked="True" VerticalAlignment="Center"/>
-              <TextBlock x:Name="TranscriptCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+              <TextBlock x:Name="TranscriptCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
             </StackPanel>
           </DockPanel>
           <TextBox x:Name="MessageText" DockPanel.Dock="Bottom" Height="170" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
@@ -2825,15 +2968,15 @@ STYLES
         <Button x:Name="ExportCalls" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
       </StackPanel>
       <StackPanel>
-        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-        <TextBlock x:Name="SubHeading" Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+        <TextBlock x:Name="SubHeading" Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
       </StackPanel>
     </DockPanel>
     <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
       <TextBox x:Name="CallSearch" Width="280" ToolTip="Search every column"/>
-      <TextBlock x:Name="CallCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+      <TextBlock x:Name="CallCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
     </StackPanel>
-    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <DataGrid x:Name="CallGrid"/>
   </DockPanel>
 </Window>
@@ -2854,11 +2997,11 @@ STYLES
         <Button x:Name="RunsCheck" Content="Check now" Style="{StaticResource Btn}" Margin="0"/>
       </StackPanel>
       <StackPanel>
-        <TextBlock Text="Runs" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-        <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Sessions started from this console in this tenant in the last seven days. Each is checked every 30 seconds while the console is open, and a Windows notification says when it finishes. Times are UTC."/>
+        <TextBlock Text="Runs" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+        <TextBlock Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" Text="Sessions started from this console in this tenant in the last seven days. Each is checked every 30 seconds while the console is open, and a Windows notification says when it finishes. Times are UTC."/>
       </StackPanel>
     </DockPanel>
-    <TextBlock x:Name="RunsNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TextBlock x:Name="RunsNote" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <DataGrid x:Name="RunsGrid"/>
   </DockPanel>
 </Window>
@@ -2873,8 +3016,8 @@ STYLES
   </Window.Resources>
   <DockPanel Margin="20,16">
     <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
-      <TextBlock Text="Run a playbook" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-      <TextBlock Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take web application targets are started in the Defender portal. Azure subscriptions and managed identities are read from Azure Resource Manager after a browser sign-in."/>
+      <TextBlock Text="Run a playbook" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+      <TextBlock Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take web application targets are started in the Defender portal. Azure subscriptions and managed identities are read from Azure Resource Manager after a browser sign-in."/>
     </StackPanel>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
       <Button x:Name="RunPortal" Content="Open in Defender" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Opens Perception in the Defender portal, where this playbook can be started"/>
@@ -2894,7 +3037,7 @@ STYLES
       <ListBox x:Name="RunPick" DisplayMemberPath="Label" Height="170" Margin="0,6,0,0" ToolTip="Recent items of this kind; choosing one fills in its id below"/>
       <TextBlock x:Name="RunValueLabel" Text="Id" FontWeight="SemiBold" Foreground="#374151" Margin="0,10,0,4"/>
       <TextBox x:Name="RunValue" Height="30" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
-      <TextBlock x:Name="RunPickNote" Foreground="#6B7280" TextWrapping="Wrap" Margin="0,6,0,0"/>
+      <TextBlock x:Name="RunPickNote" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
       <TextBlock x:Name="RunNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,12,0,0"/>
     </StackPanel>
   </DockPanel>
@@ -2910,8 +3053,8 @@ STYLES
   </Window.Resources>
   <DockPanel Margin="20,16">
     <StackPanel DockPanel.Dock="Top">
-      <TextBlock Text="Add tenant" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-      <TextBlock Foreground="#6B7280" Margin="0,4,0,12" TextWrapping="Wrap" Text="The tenant id or one of its domains. The console opens again for that tenant, and you sign in with an account that has access there."/>
+      <TextBlock Text="Add tenant" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
+      <TextBlock Foreground="{StaticResource Muted}" Margin="0,4,0,12" TextWrapping="Wrap" Text="The tenant id or one of its domains. The console opens again for that tenant, and you sign in with an account that has access there."/>
     </StackPanel>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
       <Button x:Name="TenantOpen" Content="Open" Style="{StaticResource BtnAccent}" IsDefault="True"/>
@@ -2996,11 +3139,119 @@ function Set-GridSort {
     }
 }
 
+# Status and risk values shown as coloured labels: the tone of a value, and the label colours for each tone.
+$script:ToneConverterSource = @'
+using System;
+using System.Globalization;
+using System.Windows.Data;
+using System.Windows.Media;
+namespace PerceptionAudit {
+    public class ToneConverter : IValueConverter {
+        public static string Tone(object value) {
+            string t = (value == null ? "" : value.ToString()).Trim().ToLowerInvariant();
+            if (t.Length == 0) return "";
+            if (t.Contains("fail") || t.Contains("error") || t.StartsWith("high") || t.Contains("denied") || t.Contains("blocked")) return "bad";
+            if (t.StartsWith("not ") || t.Contains("unavailable") || t.StartsWith("medium") || t.StartsWith("low") || t.Contains("warn") || t.Contains("partial")) return "warn";
+            if (t.Contains("running") || t.Contains("notstarted") || t.Contains("progress") || t.Contains("pending") || t.Contains("queued")) return "run";
+            if (t.Contains("succeeded") || t.Contains("success") || t.Contains("completed") || t.Contains("available") || t == "active" || t == "enabled") return "ok";
+            return "neutral";
+        }
+        private static Brush Make(string hex) { uint v = System.Convert.ToUInt32(hex.TrimStart('#'), 16); if (hex.Length == 7) v |= 0xFF000000; SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v)); b.Freeze(); return b; }
+        private static readonly Brush None = Make("#00000000");
+        private static readonly Brush OkBg = Make("#E7F4E7"), OkFg = Make("#107C10"), BadBg = Make("#FDE7E9"), BadFg = Make("#C42B1C");
+        private static readonly Brush WarnBg = Make("#FFF4CE"), WarnFg = Make("#8A5300"), RunBg = Make("#EBF3FC"), RunFg = Make("#0F6CBD");
+        private static readonly Brush GrayBg = Make("#EEF0F3"), GrayFg = Make("#4B5563");
+        public object Convert(object value, Type targetType, object parameter, CultureInfo culture) {
+            bool bg = "bg".Equals(parameter);
+            switch (Tone(value)) {
+                case "ok": return bg ? OkBg : OkFg;
+                case "bad": return bg ? BadBg : BadFg;
+                case "warn": return bg ? WarnBg : WarnFg;
+                case "run": return bg ? RunBg : RunFg;
+                case "neutral": return bg ? GrayBg : GrayFg;
+                default: return bg ? None : GrayFg;
+            }
+        }
+        public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) { throw new NotSupportedException(); }
+    }
+}
+'@
+
+function Initialize-ToneConverter {
+    if ('PerceptionAudit.ToneConverter' -as [type]) { return }
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+    $refs = @([Windows.Data.IValueConverter].Assembly.Location, [Windows.Media.Brush].Assembly.Location, [Windows.DependencyObject].Assembly.Location, 'System.Xaml')
+    Add-Type -TypeDefinition $script:ToneConverterSource -ReferencedAssemblies $refs
+}
+
+# Columns shown as coloured labels, and words a column header keeps as written.
+$script:ToneColumns = @('Status', 'Risk', 'RiskLevel', 'Severity', 'Lifecycle', 'State', 'Result')
+$script:HeaderWords = @{ id = 'ID'; upn = 'UPN'; ip = 'IP'; utc = 'UTC'; mcp = 'MCP'; url = 'URL'; uri = 'URI'; api = 'API'; kql = 'KQL'; json = 'JSON'; pim = 'PIM'; entra = 'Entra'; defender = 'Defender'; azure = 'Azure'; graph = 'Graph'; intune = 'Intune'; perception = 'Perception'; microsoft = 'Microsoft'; copilot = 'Copilot' }
+
+# A column header from a property name: AgentToolCalls reads Agent tool calls, SessionId reads Session ID.
+function Get-ColumnHeader {
+    param([string]$Name)
+    $spaced = ($Name -replace '_', ' ') -creplace '(?<=[a-z0-9])(?=[A-Z])', ' ' -creplace '(?<=[A-Z])(?=[A-Z][a-z])', ' '
+    $words = @($spaced -split '\s+' | Where-Object { $_ })
+    if (-not $words) { return $Name }
+    $out = for ($i = 0; $i -lt $words.Count; $i++) {
+        $w = $words[$i]
+        if ($script:HeaderWords.ContainsKey($w)) { $script:HeaderWords[$w] }
+        elseif ($w.Length -gt 1 -and $w -cmatch '^[A-Z0-9]+$') { $w }
+        elseif ($i -eq 0) { $w.Substring(0, 1).ToUpperInvariant() + $w.Substring(1) }
+        else { $w.ToLowerInvariant() }
+    }
+    $out -join ' '
+}
+
+function New-ToneColumn {
+    param([string]$Name, [string]$Header)
+    Initialize-ToneConverter
+    $converter = [PerceptionAudit.ToneConverter]::new()
+    $border = [Windows.FrameworkElementFactory]::new([Windows.Controls.Border])
+    $border.SetValue([Windows.Controls.Border]::CornerRadiusProperty, [Windows.CornerRadius]::new(9))
+    $border.SetValue([Windows.Controls.Border]::PaddingProperty, [Windows.Thickness]::new(8, 1, 8, 1))
+    $border.SetValue([Windows.FrameworkElement]::HorizontalAlignmentProperty, [Windows.HorizontalAlignment]::Left)
+    $border.SetValue([Windows.FrameworkElement]::VerticalAlignmentProperty, [Windows.VerticalAlignment]::Center)
+    $back = [Windows.Data.Binding]::new($Name); $back.Converter = $converter; $back.ConverterParameter = 'bg'
+    $border.SetBinding([Windows.Controls.Border]::BackgroundProperty, $back)
+    $text = [Windows.FrameworkElementFactory]::new([Windows.Controls.TextBlock])
+    $text.SetBinding([Windows.Controls.TextBlock]::TextProperty, [Windows.Data.Binding]::new($Name))
+    $fore = [Windows.Data.Binding]::new($Name); $fore.Converter = $converter; $fore.ConverterParameter = 'fg'
+    $text.SetBinding([Windows.Controls.TextBlock]::ForegroundProperty, $fore)
+    $text.SetValue([Windows.Controls.TextBlock]::FontSizeProperty, [double]12)
+    $text.SetValue([Windows.Controls.TextBlock]::FontWeightProperty, [Windows.FontWeights]::SemiBold)
+    $border.AppendChild($text)
+    $template = [Windows.DataTemplate]::new()
+    $template.VisualTree = $border
+    $column = [Windows.Controls.DataGridTemplateColumn]::new()
+    $column.Header = $Header
+    $column.CellTemplate = $template
+    $column.SortMemberPath = $Name
+    $column.CanUserSort = $true
+    $column.ClipboardContentBinding = [Windows.Data.Binding]::new($Name)
+    $column
+}
+
+# Each generated column: a readable header, long text cut short with the full text on hover, and status and risk as labels.
+function Set-GridColumn {
+    param([object]$Grid, [object]$Column)
+    $name = "$($Column.PropertyName)"
+    $header = Get-ColumnHeader $name
+    if ($script:ToneColumns -contains $name) { $Column.Column = New-ToneColumn -Name $name -Header $header; return }
+    $Column.Column.Header = $header
+    # A column the grid generates from a PowerShell row has a property of type object, which the grid treats as not sortable.
+    $Column.Column.CanUserSort = $true
+    if ($Column.Column -is [Windows.Controls.DataGridTextColumn]) {
+        $Column.Column.ElementStyle = $Grid.FindResource('CellText')
+        $Column.Column.MaxWidth = 520
+    }
+}
+
 function Enable-GridSorting {
     param([hashtable]$Elements)
     foreach ($grid in @($Elements.Values | Where-Object { $_ -is [Windows.Controls.DataGrid] })) {
-        # A column the grid generates from a PowerShell row has a property of type object, which the grid treats as not sortable.
-        $grid.Add_AutoGeneratingColumn({ param($s, $e) $e.Column.CanUserSort = $true })
+        $grid.Add_AutoGeneratingColumn({ param($s, $e) Set-GridColumn -Grid $s -Column $e })
         $grid.Add_Sorting({
             param($s, $e)
             $e.Handled = $true
@@ -3107,8 +3358,8 @@ function Start-PlaybookLoad {
         }
     }
     if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load; return }
-    Set-ConsoleStatus 'Sign in for the Perception MCP server in the browser page that opens...'
-    Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId } -Context $load -OnDone {
+    Set-ConsoleStatus 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
+    Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $load -OnDone {
         param($out, $err, $next)
         if ($err) { Set-ConsoleStatus "No playbooks: $err"; return }
         $script:McpToken = @($out)[-1]
@@ -3291,6 +3542,7 @@ function Start-ConsoleRefresh {
     $onData = {
         param($out, $err, $ctx)
         if ($err) { $script:DataErrors[$ctx] = $err } else { $script:Data[$ctx] = @($out) }
+        $script:Ui.UpdatedText.Text = 'Updated {0:HH:mm}' -f (Get-Date)
         if ($ctx -eq 'sessions' -and -not $err) {
             $script:SessionRows = @(ConvertTo-SessionListRow @($out))
             if (@($script:McpSessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
@@ -3356,9 +3608,9 @@ function Start-TranscriptLoad {
         }
     }
     if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load $Window; return }
-    $Window.TranscriptCount.Text = 'Sign in for the Perception MCP server in the browser page that opens...'
+    $Window.TranscriptCount.Text = 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
     $Window['Load'] = $load
-    Start-ConsoleWork -Label 'transcript sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId } -Context $Window -OnDone {
+    Start-ConsoleWork -Label 'transcript sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $Window -OnDone {
         param($out, $err, $x)
         if ($err) { $x.LoadTranscript.IsEnabled = $true; $x.TranscriptCount.Text = "No transcript: $err"; return }
         $script:McpToken = @($out)[-1]
@@ -3666,7 +3918,7 @@ function Start-OutputLoad {
         $x.OutputGrid.ItemsSource = @($rows | Select-Object Number, Kind, ContentType, Size, File, Error, Path, Text)
         $x.OutputCount.Text = if ($rows) { '{0} outputs, saved in {1}. Choose one to read it; the agents'' full findings and steps are in the Transcript tab.' -f $rows.Count, (Split-Path -Parent @($rows | Where-Object Path)[0].Path) } else { 'This session has no outputs. A running session adds them as its agents finish; the agents'' findings and steps are in the Transcript tab.' }
         if ($rows) { $x.OutputGrid.SelectedIndex = 0 }
-        foreach ($c in $x.OutputGrid.Columns) { if ("$($c.Header)" -in 'Path', 'Text') { $c.Visibility = 'Collapsed' } }
+        foreach ($c in $x.OutputGrid.Columns) { if ("$($c.SortMemberPath)" -in 'Path', 'Text') { $c.Visibility = 'Collapsed' } }
     }
 }
 
@@ -3688,7 +3940,8 @@ function Add-ConsoleRun {
 
 function Update-RunsView {
     $running = @($script:Runs | Where-Object { -not (Test-RunFinished $_.Status) }).Count
-    $script:Ui.RunsButton.Content = if ($running) { "Runs ($running running)" } else { 'Runs' }
+    $script:Ui.RunsBadge.Text = "$running running"
+    $script:Ui.RunsBadgeBox.Visibility = if ($running) { 'Visible' } else { 'Collapsed' }
     if ($AllowRun -or @($script:Runs).Count) { $script:Ui.RunsButton.Visibility = 'Visible' }
     $w = $script:RunsWindow
     if ($w -and $w.IsLoaded) {
@@ -3978,6 +4231,7 @@ function Show-Console {
     if (-not $IsWindows) { throw 'The console needs Windows. Use -Collect or -Session on other systems.' }
     if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'The console needs a single-threaded apartment: start it with Start-Console.cmd, or pwsh -STA -File .\Perception-Operation-Console.ps1 -Gui.' }
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+    Initialize-ToneConverter
     $script:ContextInfo = [pscustomobject]@{ Account = [string]$Context.Account; TenantId = [string]$Context.TenantId }
     $script:GrantedScopes = @($Context.Scopes)
     $script:Data = @{}; $script:DataErrors = @{}; $script:SessionRows = @()
@@ -4032,6 +4286,7 @@ function Show-Console {
     $script:Ui.PlaybookLoad.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
     if ($AllowRun) {
         $script:Ui.PlaybookRun.Visibility = 'Visible'
+        $script:Ui.RunModeBadge.Visibility = 'Visible'
         $script:Ui.PlaybookRun.Add_Click({ Invoke-ConsoleAction 'Run playbook' { Show-RunWindow } })
         Write-ConsoleLog 'Run mode is on'
     }
@@ -4118,7 +4373,7 @@ $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode $mo
 Write-Host "Signed in as $($context.Account) to tenant $($context.TenantId)" -ForegroundColor DarkGray
 if ($script:MissingScopes) { Write-Host ("Not consented, so the sources that need them are skipped: {0}" -f ($script:MissingScopes -join ', ')) -ForegroundColor Yellow }
 if (-not $TenantId) { Write-Host 'No -TenantId was given, so this is the tenant of the saved sign-in. Pass -TenantId to collect from another tenant.' -ForegroundColor DarkGray }
-if ($mode -eq 'SignIn') { Write-Host 'Signed in. Later runs reuse this sign-in.' -ForegroundColor Green; return }
+if ($mode -eq 'SignIn') { Clear-SignInCache; Write-Host 'Signed in. Later runs reuse this sign-in.' -ForegroundColor Green; return }
 
 $runStarted = Get-Date
 $stamp = '{0:yyyyMMdd-HHmmss}' -f $runStarted

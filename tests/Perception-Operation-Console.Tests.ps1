@@ -654,6 +654,55 @@ Describe 'Column sorting' {
     }
 }
 
+Describe 'Saved sign-in' {
+    It 'keeps the MCP and Azure sign-in in an encrypted file under the data folder, and clears it' {
+        $keep = $script:DataRoot
+        try {
+            $script:DataRoot = Join-Path $TestDrive 'data'
+            Initialize-Msal
+            $app = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($script:GraphCliClientId).WithAuthority('https://login.microsoftonline.com/organizations').WithRedirectUri('http://localhost').Build()
+            Register-SignInCache -App $app | Should -BeTrue
+            Get-SignInCachePath | Should -Be (Join-Path $script:DataRoot 'signin')
+            Test-Path (Get-SignInCachePath) | Should -BeTrue
+            @($app.GetAccountsAsync().GetAwaiter().GetResult()).Count | Should -Be 0
+            Clear-SignInCache
+            Test-Path (Get-SignInCachePath) | Should -BeFalse
+        } finally { $script:DataRoot = $keep }
+    }
+}
+
+Describe 'Grid columns' {
+    It 'turns property names into readable headers' {
+        Get-ColumnHeader 'AgentToolCalls' | Should -BeExactly 'Agent tool calls'
+        Get-ColumnHeader 'SessionId' | Should -BeExactly 'Session ID'
+        Get-ColumnHeader 'EntraAgentId' | Should -BeExactly 'Entra agent ID'
+        Get-ColumnHeader 'StartedUtc' | Should -BeExactly 'Started UTC'
+        Get-ColumnHeader 'IPAddress' | Should -BeExactly 'IP address'
+        Get-ColumnHeader 'count_' | Should -BeExactly 'Count'
+        Get-ColumnHeader 'Status' | Should -BeExactly 'Status'
+    }
+    It 'gives status and risk values a tone' {
+        Initialize-ToneConverter
+        [PerceptionAudit.ToneConverter]::Tone('succeeded, completed') | Should -Be 'ok'
+        [PerceptionAudit.ToneConverter]::Tone('Available') | Should -Be 'ok'
+        [PerceptionAudit.ToneConverter]::Tone('Not consented') | Should -Be 'warn'
+        [PerceptionAudit.ToneConverter]::Tone('Not available') | Should -Be 'warn'
+        [PerceptionAudit.ToneConverter]::Tone('failed') | Should -Be 'bad'
+        [PerceptionAudit.ToneConverter]::Tone('High') | Should -Be 'bad'
+        [PerceptionAudit.ToneConverter]::Tone('Medium') | Should -Be 'warn'
+        [PerceptionAudit.ToneConverter]::Tone('running') | Should -Be 'run'
+        [PerceptionAudit.ToneConverter]::Tone('skipped') | Should -Be 'neutral'
+        [PerceptionAudit.ToneConverter]::Tone('') | Should -Be ''
+    }
+    It 'loads the main window with its theme' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        $win = New-ConsoleWindow $script:MainXaml
+        $x = Get-NamedElements -Window $win -Xaml $script:MainXaml
+        foreach ($n in 'RunsBadge', 'RunsBadgeBox', 'RunModeBadge', 'WorkBar', 'UpdatedText', 'Account') { $x[$n] | Should -Not -BeNullOrEmpty }
+        $win.Close()
+    }
+}
+
 Describe 'Session inputs' {
     It 'masks sign-in details, custom headers and values that read like credentials' {
         $inputs = @(

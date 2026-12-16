@@ -6,16 +6,22 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 
 ### New features
 
-- **Runs.** The console follows every session started from it: **Runs** at the top lists them with their status and outputs, each running session is checked every 30 seconds, and a Windows notification says when one finishes.
+- **Runs.** The console follows every session started from it: **Runs** in the side menu lists them with their status and outputs, each running session is checked every 30 seconds, and a Windows notification says when one finishes.
 - **Outputs tab** in the session window: the summary and files a session produced, saved locally and shown in the window, for any session.
 
 ### Changes
 
+- A cleaner window. The side menu is grouped into Overview, Investigate, Operate and Health, with an icon for each page, and **Runs** shows how many sessions are running. The top bar holds the tenant, a **Run mode** label when it is on, when the data was last updated, the period, Refresh and Save evidence pack, with a thin bar under it while work is in progress. Each page opens with one line about it; **About this page** shows the rest.
+- Tables show readable column headers, status and risk as coloured labels, and long text cut short with the full text when you point at it.
 - The tool is now the **Microsoft Perception Operation Console**, to fit the operations it supports beside auditing. The script is `Perception-Operation-Console.ps1`; `Start-Console.cmd` starts it as before.
 - Saved tenants, logs and evidence packs move from `%LOCALAPPDATA%\Perception-Audit-Console` to `%LOCALAPPDATA%\Perception-Operation-Console` the first time the new copy runs.
 - `Perception-Audit-Console.ps1` stays as a small file that starts the renamed script, so commands and shortcuts that use the old name keep working.
 - The repository is now `Microsoft-Perception-Operation-Console`. GitHub sends the old address there, so existing links and update checks keep working.
 - This changelog.
+
+### Bug fixes
+
+- The Perception MCP and Azure sign-ins no longer open a browser page each time playbooks or a transcript load. They are asked for once and saved, encrypted for your Windows account, and reused across loads and console restarts. `-SignIn` clears them.
 
 ## 2026-12-15
 
