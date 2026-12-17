@@ -2,7 +2,7 @@
 
 Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack: who started each session, what the agents did, which tools and MCP servers they called, what they read through Microsoft Graph, which policies they changed, how they signed in, what was set up, and the work behind Perception consumption.
 
-The tool is read-only by default: it changes nothing in the tenant. The one exception is the console's opt-in [Run mode](#run-mode), which can start Perception sessions from playbooks only when you launch it with `-AllowRun`.
+The tool is read-only by default: it changes nothing in the tenant. The one exception is the console's opt-in [Run mode](#run-mode), which can start Perception sessions from playbooks, and stop them, only when you launch it with `-AllowRun`.
 
 What changed and when: [CHANGELOG.md](CHANGELOG.md).
 
@@ -113,12 +113,12 @@ Without `-AllowRun` the console stays read-only and has no way to start anything
 
 - The window title says **Run mode**, and the Playbooks page shows **Run playbook...**.
 - The console also asks for `Perception.Manage.All`, delegated, and `ThreatIntelligence.Read.All` to list articles. An administrator consents to it once. When it is not consented, the console opens normally and Run playbook explains why it cannot start sessions.
-- Playbooks can be started whose inputs are Defender incidents, Defender alerts (including alerts to triage), threat intelligence articles, keywords, Azure subscriptions or user-assigned managed identities, and playbooks that take no input. Playbooks that take web application targets test a live application; they are listed with the reason and an **Open in Defender** button, and are started in the Defender portal.
+- Playbooks can be started whose inputs are Defender incidents, Defender alerts (including alerts to triage), threat intelligence articles, keywords, Azure subscriptions or user-assigned managed identities, and playbooks that take no input. Playbooks that take web application targets test a live application; they are listed with the reason and an **Open in Defender** button, and are started in the Defender portal. So are the playbooks the Defender portal offers that the Perception API does not list yet: Reduce exposures risk (its input, exposure recommendations, is chosen in the portal), Reduce credential phishing risk, and Close identity attack paths used in your environment.
 - For the Azure playbooks (Identify attack paths, Assess identity risks), the console lists your Azure subscriptions and the user-assigned managed identities in the one you choose, from Azure Resource Manager, as the Defender portal does. This needs a browser sign-in of its own the first time, with the same account; it only lists, and no permission beyond your Azure access is asked for. A managed identity is sent with its subscription, as the portal sends them.
 - Each input offers recent items to choose from, or an id can be typed: alerts from the last 30 days (Microsoft Graph with `SecurityAlert.Read.All`, otherwise Advanced Hunting), incidents (with `SecurityIncident.Read.All`, otherwise named after their latest alert), Microsoft threat intelligence articles (with `ThreatIntelligence.Read.All`, which Run mode also asks for; no separate licence is needed with Defender XDR), and the items of that kind used in recent sessions. A playbook that takes more than one kind, such as Investigate attack (incidents or alerts), lists each under **Input type**; the recent items of every kind load as soon as the playbook is chosen. Type in the search box above the list to narrow it to items whose title, id, severity or date match every word typed.
 - The input is checked before anything is sent, and a confirmation names the playbook, the input, your account and the tenant. Nothing is sent until you select **Yes**.
 - The session is created through the Perception API in Microsoft Graph (`POST /beta/security/agenticSecurity/sessions`). It runs as you, records you as its initiator, needs run access to every agent in the playbook, and is billed like any other session. Microsoft Graph logs the call with your account (`GraphAPIAuditEvents`, which `perception-api-activity` reads), and the console log records the playbook and the session id.
-- To end a session, stop it in Perception. The console does not stop sessions, and a stop cannot be undone.
+- **Stop session** ends a session that is still running: on the Sessions page, in the session window and in Runs, and on the row's right-click menu. A confirmation names the session; nothing is sent until you select **Yes**. The console reads the session's status first and leaves one that has finished as it is. It then asks Perception to stop it (`POST /beta/security/agenticSecurity/sessions/{id}/cancel`, with the same `Perception.Manage.All`). Perception stops it in the background, and it then shows as failed, stopped. A stop cannot be undone: the session cannot be resumed, and running the playbook again starts a new, billed session. What the session did before it stopped, and its records, stay.
 
 `-Collect`, `-Session` and the session transcript never start or stop anything, in any mode.
 
@@ -221,7 +221,7 @@ The queries in `queries/` are a copy of `queries/10-perception` in the AI-Agent-
 | `-Transcript` | Session | Add the transcript and summary from the Perception MCP server (a browser sign-in) |
 | `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
 | `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
-| `-AllowRun` | Gui | Run mode: the Playbooks page can start sessions from playbooks; asks for `Perception.Manage.All` |
+| `-AllowRun` | Gui | Run mode: the Playbooks page can start sessions from playbooks, and running sessions can be stopped; asks for `Perception.Manage.All` |
 | `-NoSavedResults` | Gui | Keep no query results on this computer, and delete the ones kept |
 | `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
 

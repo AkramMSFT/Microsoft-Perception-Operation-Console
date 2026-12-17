@@ -241,7 +241,10 @@ Describe 'Session window' {
 
 Describe 'Hunting failures' {
     It 'explains a missing workspace table' {
-        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message "Failed to resolve table expression named 'IntuneAuditLogs'" | Should -Match 'IntuneAuditLogs is not available'
+        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message "Failed to resolve table expression named 'IntuneAuditLogs'" | Should -Be 'The AuditLogs and IntuneAuditLogs tables are not in the Microsoft Sentinel workspace connected to Defender. Send them there to see this source.'
+    }
+    It 'names a single missing table' {
+        Get-HuntingFailureText -Name 'perception-agent-conditional-access-changes' -Message "Failed to resolve table expression named 'AuditLogs'" | Should -BeLike 'The AuditLogs table is not in *Send it there*'
     }
     It 'keeps any other message' {
         Get-HuntingFailureText -Name 'perception-sessions' -Message 'Quota exceeded' | Should -Be 'Quota exceeded'
@@ -625,6 +628,31 @@ Describe 'Empty views' {
         $script:Ui = $null
     }
 
+    It 'shows why a view cannot be read in the note above the grid, not as a row' {
+        $script:ViewCache = @{}; $script:ViewErrors = @{}
+        $script:Ui = @{ ChangesView = [pscustomobject]@{ SelectedItem = 'Changes made by agents' }; ChangesAgent = [pscustomobject]@{ SelectedItem = 'All agents' }; ChangesSearch = [pscustomobject]@{ Text = '' }; ChangesGrid = [pscustomobject]@{ ItemsSource = 'unset' }; ChangesCount = [pscustomobject]@{ Text = 'Loading...' }; ChangesEmpty = [pscustomobject]@{ Text = '' }; ChangesEmptyBox = [pscustomobject]@{ Visibility = 'Collapsed' }; Period = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ Tag = '7' } } }
+        $key = 'perception-agent-policy-changes|7d|'
+        $script:ViewCache[$key] = @()
+        $script:ViewErrors[$key] = 'The AuditLogs table is not in the workspace.'
+        Show-QueryViewRows 'Changes'
+        @($script:Ui.ChangesGrid.ItemsSource).Count | Should -Be 0
+        $script:Ui.ChangesCount.Text | Should -Be 'Not available'
+        $script:Ui.ChangesEmpty.Text | Should -Be 'The AuditLogs table is not in the workspace.'
+        $script:Ui.ChangesEmptyBox.Visibility | Should -Be 'Visible'
+        $script:Ui = $null; $script:ViewErrors = @{}
+    }
+
+    It 'clears the note of the view shown before while the next view loads' {
+        $script:ViewCache = @{}; $script:ViewErrors = @{}
+        $script:Ui = @{ ChangesView = [pscustomobject]@{ SelectedItem = 'Changes made by agents' }; ChangesAgent = [pscustomobject]@{ SelectedItem = 'All agents' }; ChangesSearch = [pscustomobject]@{ Text = '' }; ChangesGrid = [pscustomobject]@{ ItemsSource = 'old' }; ChangesCount = [pscustomobject]@{ Text = 'Not available' }; ChangesEmpty = [pscustomobject]@{ Text = 'old note' }; ChangesEmptyBox = [pscustomobject]@{ Visibility = 'Visible' }; Period = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ Tag = '7' } } }
+        $script:ViewCache['perception-agent-policy-changes|7d|'] = $null
+        Show-QueryViewRows 'Changes'
+        $script:Ui.ChangesCount.Text | Should -Be 'Loading...'
+        $script:Ui.ChangesEmptyBox.Visibility | Should -Be 'Collapsed'
+        $script:Ui.ChangesGrid.ItemsSource | Should -BeNullOrEmpty
+        $script:Ui = $null
+    }
+
     It 'shows no rows, not one blank row, for an agent with nothing in the view' {
         $script:ViewCache = @{}
         $script:Ui = @{ ActivityView = [pscustomobject]@{ SelectedItem = 'Defender data tools per agent' }; ActivityAgent = [pscustomobject]@{ SelectedItem = 'Main Agent' }; ActivitySearch = [pscustomobject]@{ Text = '' }; ActivityGrid = [pscustomobject]@{ ItemsSource = 'unset' }; ActivityCount = [pscustomobject]@{ Text = 'Loading...' }; Period = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ Tag = '7' } } }
@@ -696,7 +724,7 @@ Describe 'Graph error text' {
         $detail = "`n{`n  `"error`": {`n    `"code`": `"BadRequest`",`n    `"message`": `"Operator source expression should be table or column.`"`n  }`n}" -replace '\r?\n', ' '
         $text = Format-GraphError -Summary 'Response status code does not indicate success: 400 (Bad Request).' -Detail $detail
         $text | Should -BeLike '*| BadRequest: Operator source expression should be table or column.'
-        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message $text | Should -BeLike '*is not available; send it to the workspace*'
+        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message $text | Should -BeLike '*tables are not in the Microsoft Sentinel workspace connected to Defender*'
     }
 }
 
@@ -705,14 +733,14 @@ Describe 'Saved results' {
     AfterAll { $script:DataRoot = $script:KeepRoot }
 
     It 'saves rows encrypted per tenant, period and query, and reads them back' -Skip:(-not $IsWindows) {
-        $rows = @([pscustomobject]@{ SessionId = 's1'; Started = [datetime]'2026-01-02T03:04:05Z'; Calls = 3 }, [pscustomobject]@{ SessionId = 's2'; Started = [datetime]'2026-01-03T00:00:00Z'; Calls = 0 })
+        $rows = @([pscustomobject]@{ SessionId = 'saved-session-marker-one'; Started = [datetime]'2026-01-02T03:04:05Z'; Calls = 3 }, [pscustomobject]@{ SessionId = 's2'; Started = [datetime]'2026-01-03T00:00:00Z'; Calls = 0 })
         Save-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions' -Rows $rows
         $path = Get-SavedResultPath -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions'
         $path | Should -BeLike (Join-Path $script:DataRoot 'saved*7d-sessions.dat')
-        [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($path)) | Should -Not -Match 's1'
+        [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($path)) | Should -Not -Match 'saved-session-marker-one'
         $saved = Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions'
         @($saved.Rows).Count | Should -Be 2
-        $saved.Rows[0].SessionId | Should -Be 's1'
+        $saved.Rows[0].SessionId | Should -Be 'saved-session-marker-one'
         $saved.Rows[0].Started | Should -BeOfType [datetime]
         $saved.SavedUtc | Should -BeGreaterThan (Get-Date).ToUniversalTime().AddMinutes(-5)
         Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 30 -Name 'sessions' | Should -BeNullOrEmpty
@@ -812,6 +840,36 @@ Describe 'Grid columns' {
             Set-ConsoleSetting -Name 'Theme' -Value 'Dark'
             (Get-ConsoleSetting)['Theme'] | Should -Be 'Dark'
         } finally { $script:DataRoot = $keep }
+    }
+}
+
+Describe 'Stop session' {
+    BeforeAll { $script:Sid = '6c27d97a-8003-4993-a6e3-e3a8b5a52d50' }
+    It 'asks Perception to stop a running session' {
+        Mock Invoke-Graph { if ($Method -eq 'POST') { [pscustomobject]@{ id = $script:Sid; status = 'running'; statusDetail = '' } } else { [pscustomobject]@{ id = $script:Sid; status = 'running'; statusDetail = '' } } }
+        $r = Stop-PerceptionSession -SessionId $script:Sid
+        $r.Requested | Should -BeTrue
+        Should -Invoke Invoke-Graph -Times 1 -ParameterFilter { $Method -eq 'POST' -and $Uri -like "*/security/agenticSecurity/sessions/$($script:Sid)/cancel" -and $null -eq $Body }
+        Get-StopResultText $r | Should -BeLike 'Stop requested for session*failed, stopped.'
+    }
+    It 'leaves a finished session as it is' {
+        Mock Invoke-Graph { [pscustomobject]@{ id = $script:Sid; status = 'succeeded'; statusDetail = 'completed' } }
+        $r = Stop-PerceptionSession -SessionId $script:Sid
+        $r.Requested | Should -BeFalse
+        Should -Invoke Invoke-Graph -Times 0 -ParameterFilter { $Method -eq 'POST' }
+        Get-StopResultText $r | Should -BeLike '*had already finished (succeeded, completed)*'
+    }
+    It 'refuses anything that is not a session id' {
+        { Stop-PerceptionSession -SessionId '../sessions' } | Should -Throw '*Not a session id*'
+    }
+    It 'has a Stop session button on the Sessions page, the session window and the Runs window' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        foreach ($pair in @(@($script:MainXaml, 'SessionStop'), @($script:SessionXaml, 'StopSession'), @($script:RunsXaml, 'RunsStop'))) {
+            $win = New-ConsoleWindow $pair[0]
+            $x = Get-NamedElements -Window $win -Xaml $pair[0]
+            $x[$pair[1]] | Should -Not -BeNullOrEmpty
+            $win.Close()
+        }
     }
 }
 
@@ -1010,6 +1068,16 @@ Describe 'Playbooks' {
         $m.Inputs | Should -Be 'Tool Profile: ARTEX'
         $m.Created | Should -BeLike '2026-11-27T13:13:26*'
     }
+    It 'reads an input that is only in a tag, and the CVEs in the session name' {
+        $s = [pscustomobject]@{ id = 'S9'; status = 'succeeded'; displayName = 'Reduce exposures risk - Shield devices with critical CVEs (CVE-2099-0001, CVE-2099-0002)'; inputs = $null
+            tags = @('input:exposures-risk-request=synthetic:apply-shielding-on-devices', 'method:Manual', 'playbookId=reduce-exposures-risk') }
+        (ConvertTo-McpSessionRow $s).Inputs | Should -Be 'Exposures risk request: apply shielding on devices; CVEs: CVE-2099-0001, CVE-2099-0002'
+    }
+    It 'treats a status with its detail as finished' {
+        Test-RunFinished 'succeeded, completed' | Should -BeTrue
+        Test-RunFinished 'failed, stopped' | Should -BeTrue
+        Test-RunFinished 'running' | Should -BeFalse
+    }
     It 'adds the playbook columns to the session rows by session id' {
         $m = ConvertTo-McpSessionRow $s1; $m | Add-Member -NotePropertyName Playbook -NotePropertyValue 'Extract threat intelligence'
         $rows = @(Merge-SessionPlaybook -Rows @([pscustomobject]@{ Started = 't'; SessionId = 's1'; Agents = 'Main Agent' }, [pscustomobject]@{ Started = 't2'; SessionId = 's2'; Agents = 'Recon Agent' }) -McpSessions @($m))
@@ -1026,6 +1094,12 @@ Describe 'Playbooks' {
         $d.Playbooks[0].Manual | Should -Be 1
         @($d.Sessions).Count | Should -Be 1
         $d.Sessions[0].Playbook | Should -Be 'Extract threat intelligence'
+    }
+    It 'names a playbook that is not in the catalog from its id' {
+        $s9 = [pscustomobject]@{ id = 'S9'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=reduce-exposures-risk') }
+        Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = @($s9) } } }
+        Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
+        (Get-PlaybookData -Days 7).Sessions[0].Playbook | Should -Be 'Reduce exposures risk (not in the playbook catalog)'
     }
 }
 
@@ -1157,6 +1231,18 @@ Describe 'Run mode' {
         $script:Mi = "/subscriptions/$($script:Sub)/resourceGroups/rg-app/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-app"
         $script:NoInput = ConvertTo-RunPlaybookRow ([pscustomobject]@{ id = 'p3'; uniqueName = 'weekly-brief'; displayName = 'Weekly brief'; description = ''; acceptedInputTypes = @() })
     }
+    It 'lists the playbooks only the portal offers, to start there, until the API lists them' {
+        Mock Get-GraphAll { [pscustomobject]@{ id = 'p7'; uniqueName = 'reduce-exposures-risk'; displayName = 'Reduce exposures risk'; acceptedInputTypes = @() }, [pscustomobject]@{ id = 'p1'; uniqueName = 'triage-alert'; displayName = 'Triage alert'; acceptedInputTypes = @('defenderAlertId') } }
+        $rows = @(Get-RunPlaybooks)
+        @($rows | Where-Object Playbook -EQ 'Reduce exposures risk').Count | Should -Be 1
+        @($rows | Where-Object Playbook -EQ 'Reduce exposures risk')[0].CanRun | Should -BeTrue
+        $phish = @($rows | Where-Object Playbook -EQ 'Reduce credential phishing risk')[0]
+        $phish.CanRun | Should -BeFalse
+        $phish.WebUrl | Should -Be 'https://security.microsoft.com/perception/playbooks'
+        Test-RunInput -Playbook $phish | Should -BeLike '*cannot be started from the console: The Perception API does not offer it yet: start it in the Defender portal.'
+        @($rows | Where-Object Playbook -EQ 'Close identity attack paths used in your environment').Count | Should -Be 1
+        $rows.Count | Should -Be 4
+    }
     It 'asks for the permission that starts sessions only when Run mode is on' {
         Get-RequiredScope -Mode 'Gui' | Should -Not -Contain 'Perception.Manage.All'
         Get-RequiredScope -Mode 'Gui' -AllowRun | Should -Contain 'Perception.Manage.All'
@@ -1240,11 +1326,12 @@ Describe 'Run mode' {
         $r.Choices[0].Value | Should -Be 'a-1'
         $r.Note | Should -BeLike '*need*recent sessions*'
     }
-    It 'keeps every other write out of the console' {
+    It 'keeps every other write out of the console: only starting and stopping a session change anything' {
         $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
         $writes = [regex]::Matches($code, "Invoke-Graph -Method '(POST|PATCH|PUT|DELETE)'[^\r\n]*") | ForEach-Object { $_.Value }
-        @($writes | Where-Object { $_ -notmatch '\$batchUri|/\$batch|auditLog/queries|getByIds|/agenticSecurity/sessions"' }).Count | Should -Be 0
+        @($writes | Where-Object { $_ -notmatch '\$batchUri|/\$batch|auditLog/queries|getByIds|/agenticSecurity/sessions"|"\$uri/cancel"' }).Count | Should -Be 0
         @($writes | Where-Object { $_ -match '/agenticSecurity/sessions' }).Count | Should -Be 1
+        @($writes | Where-Object { $_ -match '"\$uri/cancel"' }).Count | Should -Be 1
     }
 }
 

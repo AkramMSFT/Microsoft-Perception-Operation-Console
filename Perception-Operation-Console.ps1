@@ -570,7 +570,9 @@ function ConvertTo-FlatRow {
 function Get-HuntingFailureText {
     param([string]$Name, [string]$Message)
     if ($script:WorkspaceQueries.ContainsKey($Name) -and $Message -match 'AuditLogs|IntuneAuditLogs|MicrosoftGraphActivityLogs|Failed to resolve table|source expression should be table or column') {
-        return "$($script:WorkspaceQueries[$Name]) is not available; send it to the workspace connected to Defender to collect this source."
+        $tables = $script:WorkspaceQueries[$Name]
+        if ($tables -match ' and ') { return "The $tables tables are not in the Microsoft Sentinel workspace connected to Defender. Send them there to see this source." }
+        return "The $tables table is not in the Microsoft Sentinel workspace connected to Defender. Send it there to see this source."
     }
     $Message
 }
@@ -1550,10 +1552,25 @@ function ConvertTo-McpSessionRow {
         PlaybookKey = "$playbook"
         StartedHow  = if ($method) { "$method" } else { 'Not recorded' }
         Status      = (@("$($Session.status)", "$($Session.statusDetail)") | Where-Object { $_ }) -join ', '
-        Inputs      = (@($Session.inputs | ForEach-Object { if ($_.displayName) { "$($_.displayName)" } else { "$($_.type): $($_.value)" } }) -join '; ')
+        Inputs      = Format-McpSessionInput -Session $Session -Tags $tags
         Created     = if ($Session.createdAt) { ConvertTo-UtcText ([datetimeoffset]::Parse("$($Session.createdAt)", [Globalization.CultureInfo]::InvariantCulture)) } else { '' }
         SessionName = "$($Session.displayName)"
     }
+}
+
+# A session's inputs. Some playbooks, such as Reduce exposures risk, take an input that is not one of the API's input types:
+# it is then only in an "input:" tag, and the CVEs it names only in the session's name.
+function Format-McpSessionInput {
+    param([object]$Session, [string[]]$Tags)
+    $typed = @($Session.inputs | Where-Object { $_ } | ForEach-Object { if ("$($_.displayName)") { "$($_.displayName)" } elseif ("$($_.type)$($_.value)") { "$($_.type): $($_.value)" } } | Where-Object { $_ })
+    if ($typed) { return ($typed -join '; ') }
+    $tagged = @($Tags | Where-Object { $_ -like 'input:*' } | ForEach-Object {
+            $name, $value = $_.Substring(6) -split '=', 2
+            '{0}: {1}' -f (($name -replace '-', ' ').Substring(0, 1).ToUpperInvariant() + ($name -replace '-', ' ').Substring(1)), ("$value" -replace '^synthetic:', '' -replace '-', ' ')
+        })
+    $cves = @([regex]::Matches("$($Session.displayName)", 'CVE-\d{4}-\d{4,}') | ForEach-Object Value | Select-Object -Unique)
+    if ($cves) { $tagged += 'CVEs: ' + ($cves -join ', ') }
+    $tagged -join '; '
 }
 
 # Every playbook, and every session created in the last $Days days with its playbook, start method, status and inputs.
@@ -1577,7 +1594,7 @@ function Get-PlaybookData {
     } while ($token -and -not $older)
     $names = @{}; foreach ($p in $playbooks) { $names[$p.PlaybookKey] = $p.Playbook }
     foreach ($s in $sessions) {
-        $name = if ($names[$s.PlaybookKey]) { $names[$s.PlaybookKey] } elseif ($s.PlaybookKey) { '{0} (no longer listed)' -f ((Get-Culture).TextInfo.ToTitleCase(($s.PlaybookKey -replace '-', ' ')) -replace '^(\w+)', '$1') } else { '' }
+        $name = if ($names[$s.PlaybookKey]) { $names[$s.PlaybookKey] } elseif ($s.PlaybookKey) { $k = $s.PlaybookKey -replace '-', ' '; '{0}{1} (not in the playbook catalog)' -f $k.Substring(0, 1).ToUpperInvariant(), $k.Substring(1) } else { '' }
         $s | Add-Member -NotePropertyName Playbook -NotePropertyValue $name -Force
     }
     foreach ($p in $playbooks) {
@@ -1631,8 +1648,24 @@ function ConvertTo-RunPlaybookRow {
     }
 }
 
+# Playbooks the Defender portal offers that the Perception API does not list, so they are started in the portal. Each is shown
+# only while the API does not list a playbook of the same name.
+$script:PortalOnlyPlaybooks = @(
+    [pscustomobject]@{ Playbook = 'Reduce exposures risk'; UniqueName = 'reduce-exposures-risk'; Inputs = 'Exposure recommendations'; Description = 'Build a risk reduction plan across devices and cloud environments for the exposure recommendations you choose, such as vulnerabilities with critical CVEs.' }
+    [pscustomobject]@{ Playbook = 'Reduce credential phishing risk'; UniqueName = ''; Inputs = 'None'; Description = 'Strengthen privileged account security with phishing-resistant authentication.' }
+    [pscustomobject]@{ Playbook = 'Close identity attack paths used in your environment'; UniqueName = ''; Inputs = 'None'; Description = 'Find and address Conditional Access gaps for users targeted by identity-based attacks.' }
+)
+
 function Get-RunPlaybooks {
-    @(Get-GraphAll -Uri "$script:GraphBeta/security/agenticSecurity/playbookDefinitions" | ForEach-Object { ConvertTo-RunPlaybookRow $_ } | Sort-Object Playbook)
+    $listed = @(Get-GraphAll -Uri "$script:GraphBeta/security/agenticSecurity/playbookDefinitions" | ForEach-Object { ConvertTo-RunPlaybookRow $_ })
+    $portal = @($script:PortalOnlyPlaybooks | Where-Object { $_.Playbook -notin $listed.Playbook -and (-not $_.UniqueName -or $_.UniqueName -notin $listed.UniqueName) } | ForEach-Object {
+            [pscustomobject][ordered]@{
+                Playbook = $_.Playbook; Description = $_.Description; Inputs = $_.Inputs; CanRun = $false
+                Reason = 'The Perception API does not offer it yet: start it in the Defender portal'
+                Kinds = @(); WebUrl = 'https://security.microsoft.com/perception/playbooks'; Id = ''; UniqueName = $_.UniqueName
+            }
+        })
+    @($listed + $portal | Sort-Object Playbook)
 }
 
 # Why an input cannot be sent, or an empty string when it can.
@@ -1748,6 +1781,28 @@ function Start-PerceptionSession {
     }
 }
 
+# Stop a session as the signed-in user. Its status is read first, so a session that already finished is left as it is. Perception
+# accepts the request and stops the session in the background; a stopped session then reads failed, with the detail stopped.
+# What it did before it stopped, and its records, stay.
+function Stop-PerceptionSession {
+    param([string]$SessionId)
+    if ($SessionId -notmatch $script:GuidPattern) { throw "Not a session id: $SessionId" }
+    $uri = "$script:GraphBeta/security/agenticSecurity/sessions/$SessionId"
+    $before = Invoke-Graph -Uri "$uri`?`$select=id,status,statusDetail"
+    if (Test-RunFinished $before.status) {
+        return [pscustomobject]@{ SessionId = $SessionId; Requested = $false; Status = "$($before.status)"; Detail = "$($before.statusDetail)" }
+    }
+    $after = Invoke-Graph -Method 'POST' -Uri "$uri/cancel"
+    [pscustomobject]@{ SessionId = $SessionId; Requested = $true; Status = "$($after.status)"; Detail = "$($after.statusDetail)" }
+}
+
+# What the console says after a stop request.
+function Get-StopResultText {
+    param([object]$Result)
+    if (-not $Result.Requested) { return 'Session {0} had already finished ({1}), so nothing was changed.' -f $Result.SessionId, ((@($Result.Status, $Result.Detail) | Where-Object { $_ }) -join ', ') }
+    'Stop requested for session {0}. Perception stops it in the background; it then shows as failed, stopped.' -f $Result.SessionId
+}
+
 # ---------------------------------------------------------------------------------------------
 # Runs started from this console: each one's status is read every 30 seconds until it finishes, and a Windows notification
 # says so. runs.json in the console's data folder holds them per tenant for seven days, so a run still going when the console
@@ -1755,7 +1810,8 @@ function Start-PerceptionSession {
 # ---------------------------------------------------------------------------------------------
 $script:RunFinished = @('succeeded', 'failed', 'skipped', 'cancelled', 'canceled')
 
-function Test-RunFinished { param([string]$Status) $script:RunFinished -contains "$Status".ToLowerInvariant() }
+# A status can carry its detail after a comma, as in "succeeded, completed".
+function Test-RunFinished { param([string]$Status) $script:RunFinished -contains "$Status".Split(',')[0].Trim().ToLowerInvariant() }
 
 function Get-RunListPath { Join-Path $script:DataRoot 'runs.json' }
 
@@ -3042,6 +3098,7 @@ STYLES
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="SessionPlaybooks" Content="Load playbooks" Style="{StaticResource Btn}"/>
             <Button x:Name="OpenDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+            <Button x:Name="SessionStop" Content="Stop session" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Stop the selected session if it is still running (Run mode)"/>
             <Button x:Name="ExportSessions" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the sessions shown to a CSV file"/>
             <Button x:Name="OpenSession" Content="Details..." Style="{StaticResource BtnAccent}" Margin="0"/>
           </StackPanel>
@@ -3169,6 +3226,7 @@ STYLES
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
         <Button x:Name="Defender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+        <Button x:Name="StopSession" Content="Stop session" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Stop this session if it is still running (Run mode)"/>
         <Button x:Name="ExportTimeline" Content="Export timeline" Style="{StaticResource Btn}"/>
         <Button x:Name="Pack" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
       </StackPanel>
@@ -3269,6 +3327,7 @@ STYLES
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
         <Button x:Name="RunsOpen" Content="Open results" Style="{StaticResource BtnAccent}"/>
         <Button x:Name="RunsDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+        <Button x:Name="RunsStop" Content="Stop session" Style="{StaticResource Btn}" IsEnabled="False" ToolTip="Stop the selected run while it is still going"/>
         <Button x:Name="RunsCheck" Content="Check now" Style="{StaticResource Btn}" Margin="0"/>
       </StackPanel>
       <StackPanel>
@@ -3759,6 +3818,7 @@ function Show-SessionList {
 
 # Activity and Changes pages: one view at a time, read when first shown and kept until Refresh or a new period or agent.
 $script:ViewCache = @{}
+$script:ViewErrors = @{}
 
 function Get-AgentFilter {
     param([string]$Page)
@@ -3778,6 +3838,7 @@ function Show-QueryView {
     $script:Ui["${Page}Note"].Text = '{0} Period: {1}.' -f $view.Note, $params.window
     if ($script:ViewCache.ContainsKey($key)) { Show-QueryViewRows $Page; return }
     $script:ViewCache[$key] = $null
+    $script:ViewErrors.Remove($key)
     $script:Ui["${Page}Grid"].ItemsSource = $null
     $script:Ui["${Page}Count"].Text = 'Loading...'
     $label = if ($agent) { "$($view.Label) for $agent" } else { $view.Label }
@@ -3785,8 +3846,9 @@ function Show-QueryView {
     Start-ConsoleWork -Label $label -Command $command -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query } -OnDone {
         param($out, $err, $ctx)
         # Assigned in each branch: an if-expression would turn an empty result into $null, which means still loading.
-        if ($err) { $script:ViewCache[$ctx.Key] = @([pscustomobject]@{ Error = (Get-HuntingFailureText -Name $ctx.Query -Message $err) }) }
-        else { $script:ViewCache[$ctx.Key] = @($out) }
+        # A view that cannot be read shows why in the note above the grid, not as a row in it.
+        if ($err) { $script:ViewErrors[$ctx.Key] = Get-HuntingFailureText -Name $ctx.Query -Message $err; $script:ViewCache[$ctx.Key] = @() }
+        else { $script:ViewErrors.Remove($ctx.Key); $script:ViewCache[$ctx.Key] = @($out) }
         Show-QueryViewRows $ctx.Page
         $unnamed = @($out | Where-Object { $null -ne $_ -and (($_.PSObject.Properties.Name -contains 'ItemType' -and $_.ItemType -eq 'Alert' -and -not "$($_.ItemName)") -or ($_.PSObject.Properties.Name -contains 'ObjectType' -and $_.ObjectType -in 'alerts_v2', 'incidents' -and -not "$($_.ObjectName)")) })
         $namer = @{ 'perception-agent-work-items' = 'Add-AlertName'; 'perception-agent-objects-touched' = 'Add-ObjectAlertName' }[$ctx.Query]
@@ -3828,7 +3890,21 @@ function Show-QueryViewRows {
     $params = Get-ViewParameters -View $view -Days (Get-PeriodDays) -Agent $agent
     $key = '{0}|{1}|{2}' -f $view.Query, $params.window, $(if ($view.AgentParameter) { $agent } else { '' })
     $rows = $script:ViewCache[$key]
-    if ($null -eq $rows) { return }
+    if ($null -eq $rows) {
+        # Still loading: nothing from the view shown before stays on the page.
+        $script:Ui["${Page}Grid"].ItemsSource = $null
+        $script:Ui["${Page}Count"].Text = 'Loading...'
+        if ($script:Ui["${Page}EmptyBox"]) { $script:Ui["${Page}EmptyBox"].Visibility = 'Collapsed' }
+        return
+    }
+    $failure = $script:ViewErrors[$key]
+    if ($failure) {
+        $script:Ui["${Page}Grid"].ItemsSource = @()
+        $script:Ui["${Page}Count"].Text = 'Not available'
+        if ($script:Ui["${Page}Empty"]) { $script:Ui["${Page}Empty"].Text = $failure; $script:Ui["${Page}EmptyBox"].Visibility = 'Visible' }
+        else { Set-ConsoleStatus $failure }
+        return
+    }
     $shown = @(Select-MatchingRows -Rows @(Select-AgentRows -Rows $rows -Agent $agent) -Text $script:Ui["${Page}Search"].Text)
     $script:Ui["${Page}Grid"].ItemsSource = $shown
     $script:Ui["${Page}Count"].Text = if (@($rows).Count -eq 0 -or $shown.Count -eq 0) { '0 rows' } else { '{0:N0} of {1:N0} rows' -f $shown.Count, @($rows).Count }
@@ -3976,7 +4052,7 @@ function Start-ConsoleRefresh {
     Show-HomeCards
     Show-SessionList
     $script:Ui.AgentWork.ItemsSource = $null
-    $script:ViewCache = @{}
+    $script:ViewCache = @{}; $script:ViewErrors = @{}
     # Playbook counts follow the period: read them again when they were loaded and the MCP sign-in is still valid.
     if (@($script:PlaybookRows).Count -and $script:PlaybookDays -ne $days -and $script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpSessionRows = @(); Start-PlaybookLoad }
     foreach ($page in 'Activity', 'Changes') { if ($script:Ui["Page$page"].Visibility -eq 'Visible') { Show-QueryView $page } }
@@ -4204,7 +4280,7 @@ function Start-RunChoiceLoad {
     $azure = $Kind -like 'azure*'
     $command = if ($azure) { 'Get-AzureChoices' } else { 'Get-RunInputChoices' }
     $arguments = if ($azure) { @{ Kind = $Kind; Subscription = $Subscription } } else { @{ Kind = $Kind } }
-    Start-ConsoleWork -Label $(if ($azure) { "Azure $($script:RunInputKinds[$Kind].ToLowerInvariant())s" } else { "Recent $($script:RunInputKinds[$Kind])" }) -Command $command -Arguments $arguments -Context @{ Window = $Window; Key = $key; Kind = $Kind } -OnDone {
+    Start-ConsoleWork -Label $(if ($azure) { @{ azureSubscriptionId = 'Azure subscriptions'; azureIdentityId = 'Azure managed identities' }[$Kind] } else { "Recent $($script:RunInputKinds[$Kind])" }) -Command $command -Arguments $arguments -Context @{ Window = $Window; Key = $key; Kind = $Kind } -OnDone {
         param($out, $err, $c)
         $x = $c.Window
         [void]$x.Loading.Remove($c.Key)
@@ -4264,7 +4340,7 @@ function Show-RunWindow {
         $x = [Windows.Window]::GetWindow($s).Tag
         $p = $x.RunPlaybook.SelectedItem
         if (-not $p) { return }
-        $x.RunDescription.Text = "$($p.Description)".Trim()
+        $x.RunDescription.Text = ("$($p.Description)".Trim() + $(if (-not $p.CanRun -and $p.Inputs -and $p.Inputs -ne 'None') { " Input in the portal: $($p.Inputs)." })).Trim()
         # The subscription has a picker of its own; the other inputs are chosen under Input type.
         $kinds = @($p.Kinds | Where-Object { $script:RunInputKinds.Contains($_) -and $_ -ne 'azureSubscriptionId' })
         $x.RunKind.ItemsSource = @($kinds | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = $script:RunInputKinds[$_] } })
@@ -4434,8 +4510,50 @@ function Show-RunsWindow {
     $d.RunsGrid.Add_MouseDoubleClick({ param($s) Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
     $d.RunsDefender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $r = & ([Windows.Window]::GetWindow($s).Tag.Selected) $s; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $d.RunsCheck.Add_Click({ Invoke-ConsoleAction 'Check runs' { Start-RunPoll -All } })
+    $d.RunsStop.Add_Click({ param($s) Invoke-ConsoleAction 'Stop session' { $r = & ([Windows.Window]::GetWindow($s).Tag.Selected) $s; if ($r) { Start-SessionStop -SessionId $r.SessionId -What "Playbook: $($r.Playbook). $($r.Input)" } } })
+    $d.RunsGrid.Add_SelectionChanged({ param($s) $r = $s.SelectedItem; [Windows.Window]::GetWindow($s).Tag.RunsStop.IsEnabled = [bool]($r -and -not (Test-RunFinished $r.Status)) })
+    Set-RowActions -Grid $d.RunsGrid -Actions @(@('Open results', $d.RunsOpen), @('Open in Defender', $d.RunsDefender), @('Stop session', $d.RunsStop))
     $win.Show()
     Update-RunsView
+}
+
+# Read the session's status first, so only a running session asks to be stopped; then ask, then stop it in the background.
+# Only in Run mode: stopping changes the tenant, and needs Perception.Manage.All.
+function Start-SessionStop {
+    param([string]$SessionId, [string]$What)
+    if (-not $AllowRun) { return }
+    if ($SessionId -notmatch $script:GuidPattern) { Set-ConsoleStatus 'Select a session first.'; return }
+    Set-ConsoleStatus "Reading the status of session $SessionId..."
+    Start-ConsoleWork -Label 'session status' -Command 'Get-RunStates' -Arguments @{ SessionIds = @($SessionId) } -Context ([pscustomobject]@{ Id = $SessionId; What = $What }) -OnDone {
+        param($out, $err, $c)
+        $state = @($out)[-1]
+        if ($err -or -not $state -or $state.Error) { Set-ConsoleStatus ('The status of session {0} could not be read: {1}' -f $c.Id, $(if ($err) { $err } else { $state.Error })); return }
+        if (Test-RunFinished $state.Status) {
+            Set-ConsoleStatus (Get-StopResultText ([pscustomobject]@{ SessionId = $c.Id; Requested = $false; Status = $state.Status; Detail = $state.Detail }))
+            return
+        }
+        Confirm-SessionStop -SessionId $c.Id -What $c.What -Status $state.Status
+    }
+}
+
+function Confirm-SessionStop {
+    param([string]$SessionId, [string]$What, [string]$Status)
+    $text = "Stop session ${SessionId}?`n`nStatus: $Status$(if ($What) { "`n$What" })`n`nPerception stops the session and its agents. This cannot be undone: a stopped session cannot be resumed, and running the playbook again starts a new, billed session. What the session did before it stopped, and its records, stay."
+    if ([Windows.MessageBox]::Show($text, 'Stop session', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+    Write-ConsoleLog "Stop requested: session $SessionId"
+    Set-ConsoleStatus "Stopping session $SessionId..."
+    Start-ConsoleWork -Label 'stop session' -Command 'Stop-PerceptionSession' -Arguments @{ SessionId = $SessionId } -Context $SessionId -OnDone {
+        param($out, $err, $id)
+        if ($err) {
+            Write-ConsoleLog "Stop failed: session $id, $err"
+            [Windows.MessageBox]::Show("Session $id could not be stopped: $err", 'Stop session', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $result = @($out)[-1]
+        Write-ConsoleLog ('Stop: session {0}, requested {1}, status {2}' -f $id, $result.Requested, $result.Status)
+        Set-ConsoleStatus (Get-StopResultText $result)
+        if (@($script:Runs | Where-Object SessionId -EQ "$id".ToLowerInvariant()).Count) { Start-RunPoll -All }
+    }
 }
 
 # Reads the status of the runs still going (or, with -All, of every run), one piece of work at a time.
@@ -4513,6 +4631,8 @@ function Show-SessionWindow {
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
     $d.Defender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" } })
     $d.Pack.Add_Click({ param($s) Invoke-ConsoleAction 'Save evidence pack' { $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId } })
+    if ($AllowRun -and -not (Test-RunFinished $Row.Status)) { $d.StopSession.Visibility = 'Visible' }
+    $d.StopSession.Add_Click({ param($s) Invoke-ConsoleAction 'Stop session' { $x = [Windows.Window]::GetWindow($s).Tag; Start-SessionStop -SessionId $x.SessionId } })
     $d.ExportTimeline.Add_Click({ param($s) Invoke-ConsoleAction 'Export timeline' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Timeline -Name "timeline-$($x.SessionId).csv" } })
     $filter = {
         param($s)
@@ -4769,7 +4889,9 @@ function Show-Console {
     $script:Ui.ActivityGrid.Add_MouseDoubleClick({ if (Test-ToolCallView) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
     $script:Ui.ActivityView.Add_SelectionChanged({ $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' } })
     $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
-    Set-RowActions -Grid $script:Ui.SessionGrid -Actions @(@('Details...', $script:Ui.OpenSession), @('Open in Defender', $script:Ui.OpenDefender))
+    Set-RowActions -Grid $script:Ui.SessionGrid -Actions @(@('Details...', $script:Ui.OpenSession), @('Open in Defender', $script:Ui.OpenDefender), @('Stop session', $script:Ui.SessionStop))
+    if ($AllowRun) { $script:Ui.SessionStop.Visibility = 'Visible' }
+    $script:Ui.SessionStop.Add_Click({ Invoke-ConsoleAction 'Stop session' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Start-SessionStop -SessionId $r.SessionId -What "Started $($r.Started) UTC. Agents: $($r.Agents)." } else { Set-ConsoleStatus 'Select a session first.' } } })
     Set-RowActions -Grid $script:Ui.AgentGrid -Actions @(@('Its sessions', $script:Ui.AgentSessions), @('Its activity', $script:Ui.AgentActivity), @('Its risks', $script:Ui.AgentRisks))
     Set-RowActions -Grid $script:Ui.PlaybookGrid -Actions @(@('Its sessions', $script:Ui.PlaybookSessions), @('Open in Defender', $script:Ui.PlaybookOpen), @('Run playbook...', $script:Ui.PlaybookRun))
     Set-RowActions -Grid $script:Ui.ActivityGrid -Actions @('Calls...', $script:Ui.ActivityCalls)

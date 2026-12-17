@@ -9,6 +9,8 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 - **Saved results.** The console opens with the last results of Home, Sessions and Agents for the tenant and period, instead of empty pages, and refreshes them in the background. The top bar shows when the saved results are from until the new ones arrive. They are kept on this computer, encrypted for your Windows account; `-NoSavedResults` turns this off and deletes them.
 - **Dark mode.** The console follows the Windows light or dark app setting, and the button beside Refresh switches it; the console opens again in the chosen theme with the saved results.
 - **Right-click a row** for the page's actions on it, and to copy a value or the whole row.
+- **Run playbook...** also lists the playbooks the Defender portal offers that the Perception API does not list yet (Reduce exposures risk, Reduce credential phishing risk, Close identity attack paths used in your environment), with **Open in Defender** to start them there.
+- **Stop session** in Run mode ends a running session from the Sessions page, the session window or Runs, after a confirmation. A session that has already finished is left as it is.
 
 ### Changes
 
@@ -19,6 +21,8 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 
 ### Bug fixes
 
+- Sessions of a playbook that is not in the playbook catalog, such as Reduce exposures risk, are named "Reduce exposures risk (not in the playbook catalog)", where they read "no longer listed", and show their input and the CVEs they name, where they showed ":".
+- A page whose source cannot be read, such as Changes when the Entra and Intune audit tables are not connected, now explains why above an empty table, where it showed the reason as a row named Error.
 - On Home, the agent policy changes source now says the Entra and Intune audit tables are not connected, where it showed a query error.
 - The agent queries skip records that cannot belong to an agent user before reading their details, so they do less work.
 - Results of a query started before the period changed no longer replace the results for the new period.
