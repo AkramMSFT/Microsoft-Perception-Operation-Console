@@ -448,6 +448,26 @@ Describe 'Console data' {
         ($cards | Where-Object Title -eq 'Sessions').Note | Should -Match '1 started by a person, 1 by an agent'
         ($cards | Where-Object Title -eq 'Model calls').Note | Should -Be 'Loading'
         ($cards | Where-Object Title -eq 'Changes made by agents').Note | Should -Match 'AuditLogs is not available'
+        ($cards | Where-Object Title -eq 'Changes made by agents').Tone | Should -Be 'off'
+        ($cards | Where-Object Title -eq 'Sessions').Tone | Should -Be 'accent'
+        ($cards | Where-Object Title -eq 'Model calls').Tone | Should -Be 'neutral'
+        @($cards | Where-Object { -not $_.Icon }).Count | Should -Be 0
+    }
+    It 'colours a card by what its numbers show' {
+        $data = @{
+            inventory   = @([pscustomobject]@{ AgentName = 'A'; ActiveRiskIndicators = '["x"]' }, [pscustomobject]@{ AgentName = 'B'; ActiveRiskIndicators = '[]' })
+            consumption = @([pscustomobject]@{ ModelCalls = 5; FailedModelCalls = 0; ToolCalls = 3; McpToolCalls = 1; FailedToolCalls = 2 })
+            mcpClients  = @()
+            policyChanges = @()
+        }
+        $cards = @(Get-HomeCards -Data $data)
+        ($cards | Where-Object Title -eq 'Agents').Tone | Should -Be 'bad'
+        ($cards | Where-Object Title -eq 'Tool calls').Tone | Should -Be 'warn'
+        ($cards | Where-Object Title -eq 'Model calls').Tone | Should -Be 'neutral'
+        ($cards | Where-Object Title -eq 'MCP and API clients').Tone | Should -Be 'ok'
+        ($cards | Where-Object Title -eq 'Changes made by agents').Tone | Should -Be 'ok'
+        (Get-CardColors 'bad').Edge | Should -Be 'BadFg'
+        (Get-CardColors 'ok').Edge | Should -Be ''
     }
     It 'reports each permission as available or not consented' {
         $rows = @(Get-PermissionRows -Granted 'ThreatHunting.Read.All')
@@ -755,7 +775,88 @@ Describe 'Grid columns' {
         Add-Type -AssemblyName PresentationFramework
         $win = New-ConsoleWindow $script:MainXaml
         $x = Get-NamedElements -Window $win -Xaml $script:MainXaml
-        foreach ($n in 'RunsBadge', 'RunsBadgeBox', 'RunModeBadge', 'WorkBar', 'UpdatedText', 'Account') { $x[$n] | Should -Not -BeNullOrEmpty }
+        foreach ($n in 'RunsBadge', 'RunsBadgeBox', 'RunModeBadge', 'WorkBar', 'UpdatedText', 'Account', 'ThemeButton', 'AgentFacts', 'AgentPanelTitle') { $x[$n] | Should -Not -BeNullOrEmpty }
+        $win.Close()
+    }
+    It 'opens every window in the light and the dark theme' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        $keep = $script:Theme
+        try {
+            foreach ($theme in 'Light', 'Dark') {
+                $script:Theme = $theme
+                foreach ($xaml in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml) {
+                    $win = New-ConsoleWindow $xaml
+                    $win.Background.Color.ToString() | Should -Be ('#FF' + $script:ThemePalette[$theme].Canvas.TrimStart('#'))
+                    $win.Close()
+                }
+            }
+        } finally { $script:Theme = $keep }
+    }
+    It 'has the same colours named in both themes' {
+        @($script:ThemePalette.Light.Keys) | Should -Be @($script:ThemePalette.Dark.Keys)
+        foreach ($t in 'Light', 'Dark') { foreach ($v in $script:ThemePalette[$t].Values) { $v | Should -Match '^#[0-9A-F]{6}$' } }
+    }
+    It 'follows the saved theme, or Windows when none is saved' {
+        Resolve-ConsoleTheme -Preference 'Dark' | Should -Be 'Dark'
+        Resolve-ConsoleTheme -Preference 'Light' | Should -Be 'Light'
+        Mock Get-ItemPropertyValue { 0 }
+        Resolve-ConsoleTheme -Preference 'System' | Should -Be 'Dark'
+        Mock Get-ItemPropertyValue { 1 }
+        Resolve-ConsoleTheme -Preference '' | Should -Be 'Light'
+    }
+    It 'saves settings in the data folder' {
+        $keep = $script:DataRoot
+        try {
+            $script:DataRoot = Join-Path $TestDrive 'settings'
+            (Get-ConsoleSetting).Count | Should -Be 0
+            Set-ConsoleSetting -Name 'Theme' -Value 'Dark'
+            (Get-ConsoleSetting)['Theme'] | Should -Be 'Dark'
+        } finally { $script:DataRoot = $keep }
+    }
+}
+
+Describe 'Agent panel, session labels and row menus' {
+    It 'groups the facts of an agent, with risk as a label' {
+        $row = [pscustomobject]@{ Agent = 'Triage'; Coverage = 'Full'; RiskIndicators = 'Unusual sign-in'; Platform = 'Microsoft Perception'; Lifecycle = 'Active'; AgentUser = ''; Events = 12000; AgentToolCalls = 40; DataToolCalls = 3; LastActivity = '2026-01-02'; EntraAgentId = 'id-1' }
+        $facts = @(Get-AgentFacts $row)
+        @($facts | Select-Object -ExpandProperty Group -Unique) | Should -Be @('Identity', 'Risk', 'Activity, last 30 days')
+        ($facts | Where-Object Label -eq 'Agent user') | Should -BeNullOrEmpty
+        ($facts | Where-Object Label -eq 'Active risk indicators').Tone | Should -Be 'bad'
+        ($facts | Where-Object Label -eq 'Events').Value | Should -Be '12k'
+        $row.RiskIndicators = ''
+        ((Get-AgentFacts $row) | Where-Object Label -eq 'Active risk indicators').Value | Should -Be 'None'
+    }
+    It 'labels a session by status, start, playbook, length, agents and failures' {
+        $labels = @(Get-SessionLabels ([pscustomobject]@{ Status = 'completed'; StartedBy = 'a@x'; Playbook = 'Triage'; Minutes = 4; Agents = 'One, Two'; FailedTools = 2 }))
+        $labels.Text | Should -Be @('completed', 'Started by a person', 'Playbook: Triage', '4 min', '2 agents', '2 failed tool calls')
+        ($labels | Where-Object Text -eq '2 failed tool calls').Tone | Should -Be 'bad'
+        $auto = @(Get-SessionLabels ([pscustomobject]@{ StartedBy = ''; Agents = 'One'; Minutes = ''; FailedTools = 0 }))
+        $auto.Text | Should -Be @('Automated or started by an agent', 'One')
+    }
+    It 'copies a value or a whole row' {
+        $item = [pscustomobject]@{ Agent = 'Triage'; Tools = '["a","b"]' }
+        Get-RowCopyText -Item $item -Column 'Tools' | Should -Be 'a, b'
+        Get-RowCopyText -Item $item | Should -Be ("Agent: Triage{0}Tools: a, b" -f [Environment]::NewLine)
+        Get-RowCopyText -Item $null | Should -Be ''
+    }
+    It 'adds a row menu to every grid, with the page actions first' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        $win = New-ConsoleWindow $script:MainXaml
+        $x = Get-NamedElements -Window $win -Xaml $script:MainXaml
+        Enable-GridSorting $x
+        $x.SessionGrid.ContextMenu | Should -Not -BeNullOrEmpty
+        Set-RowActions -Grid $x.SessionGrid -Actions @(@('Details...', $x.OpenSession))
+        $x.SessionGrid.ContextMenu.Tag.Actions[0].Header | Should -Be 'Details...'
+        $row = [pscustomobject]@{ SessionId = 's-1'; Agents = 'One' }
+        $x.SessionGrid.ItemsSource = @($row)
+        $x.SessionGrid.SelectedItem = $row
+        $menu = $x.SessionGrid.ContextMenu
+        $menu.Tag.Column = 'SessionId'
+        $menu.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.ContextMenu]::OpenedEvent)))
+        @($menu.Items | ForEach-Object { "$($_.Header)" }) | Should -Be @('Details...', '', 'Copy value', 'Copy row')
+        Mock Set-Clipboard { $script:Copied = $Value }
+        $menu.Items[2].RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.MenuItem]::ClickEvent)))
+        $script:Copied | Should -Be 's-1'
         $win.Close()
     }
 }

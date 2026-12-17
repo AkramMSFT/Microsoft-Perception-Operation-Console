@@ -2284,6 +2284,9 @@ function Get-AgentWorkRows {
 }
 
 # The Home cards. A dataset that has not arrived is $null and its card says so; one that failed shows why.
+# Each Home card: its number, a line under it, the page it opens, an icon, and a tone. The tone is bad when something failed or
+# an agent carries an active risk indicator, warn when there is something to look at, ok when a check came back clean, and
+# neutral for plain counts.
 function Get-HomeCards {
     param([hashtable]$Data, [hashtable]$Errors = @{})
     $state = {
@@ -2293,61 +2296,61 @@ function Get-HomeCards {
         'ready'
     }
     $card = {
-        param([string]$Key, [string]$Title, [string]$Target, [scriptblock]$Fill)
+        param([string]$Key, [string]$Title, [string]$Target, [string]$Icon, [scriptblock]$Fill)
         $s = & $state $Key
-        $value = '...'; $note = 'Loading'
-        if ($s -eq 'failed') { $value = '-'; $note = "Not available: $($Errors[$Key])" }
-        elseif ($s -eq 'ready') { $v = & $Fill @($Data[$Key]); $value = $v[0]; $note = $v[1] }
-        [pscustomobject]@{ Key = $Key; Title = $Title; Value = $value; Note = $note; Target = $Target }
+        $value = '...'; $note = 'Loading'; $tone = 'neutral'
+        if ($s -eq 'failed') { $value = '-'; $note = "Not available: $($Errors[$Key])"; $tone = 'off' }
+        elseif ($s -eq 'ready') { $v = @(& $Fill @($Data[$Key])); $value = $v[0]; $note = $v[1]; if ($v.Count -gt 2 -and $v[2]) { $tone = $v[2] } }
+        [pscustomobject]@{ Key = $Key; Title = $Title; Value = $value; Note = $note; Target = $Target; Icon = $Icon; Tone = $tone }
     }
-    & $card 'sessions' 'Sessions' 'Sessions' {
+    & $card 'sessions' 'Sessions' 'Sessions' ([char]0xE8FD) {
         param($rows)
         $byPerson = @($rows | Where-Object { (ConvertTo-ListText $_.StartedBy) -ne '' }).Count
-        (Format-Count $rows.Count), ('{0} started by a person, {1} by an agent or automation' -f $byPerson, ($rows.Count - $byPerson))
+        (Format-Count $rows.Count), ('{0} started by a person, {1} by an agent or automation' -f $byPerson, ($rows.Count - $byPerson)), 'accent'
     }
-    & $card 'sessions' 'People who ran agents' 'Sessions' {
+    & $card 'sessions' 'People who ran agents' 'Sessions' ([char]0xE716) {
         param($rows)
         $people = @($rows | ForEach-Object { (ConvertTo-ListText $_.StartedBy) -split ',\s*' } | Where-Object { $_ } | Select-Object -Unique)
         (Format-Count $people.Count), 'Distinct users who started a session'
     }
-    & $card 'consumption' 'Model calls' 'Sessions' {
+    & $card 'consumption' 'Model calls' 'Sessions' ([char]0xE945) {
         param($rows)
         $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ModelCalls } | Measure-Object -Sum).Sum
         $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedModelCalls } | Measure-Object -Sum).Sum
-        (Format-Count $calls), ('{0} failed' -f (Format-Count $failed))
+        (Format-Count $calls), ('{0} failed' -f (Format-Count $failed)), $(if ($failed) { 'warn' } else { 'neutral' })
     }
-    & $card 'consumption' 'Tool calls' 'Activity|All tool calls per agent' {
+    & $card 'consumption' 'Tool calls' 'Activity|All tool calls per agent' ([char]0xE90F) {
         param($rows)
         $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ToolCalls } | Measure-Object -Sum).Sum
         $mcp = ($rows | ForEach-Object { ConvertTo-Number $_.McpToolCalls } | Measure-Object -Sum).Sum
         $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedToolCalls } | Measure-Object -Sum).Sum
-        (Format-Count $calls), ('{0} to MCP servers, {1} failed' -f (Format-Count $mcp), (Format-Count $failed))
+        (Format-Count $calls), ('{0} to MCP servers, {1} failed' -f (Format-Count $mcp), (Format-Count $failed)), $(if ($failed) { 'warn' } else { 'neutral' })
     }
-    & $card 'inventory' 'Agents' 'Agents' {
+    & $card 'inventory' 'Agents' 'Agents' ([char]0xE99A) {
         param($rows)
         $agents = @($rows | Where-Object { $_.AgentName -and $_.AgentName -ne 'Unresolved agent user' })
         $risky = @($agents | Where-Object { (ConvertTo-ListText $_.ActiveRiskIndicators) -ne '' })
-        (Format-Count $agents.Count), ('{0} with an active risk indicator' -f $risky.Count)
+        (Format-Count $agents.Count), ('{0} with an active risk indicator' -f $risky.Count), $(if ($risky.Count) { 'bad' } else { 'ok' })
     }
-    & $card 'mcpClients' 'MCP and API clients' 'Activity|MCP and API clients' {
+    & $card 'mcpClients' 'MCP and API clients' 'Activity|MCP and API clients' ([char]0xE968) {
         param($rows)
         $users = @($rows | Select-Object -ExpandProperty User -ErrorAction SilentlyContinue | Select-Object -Unique)
         $apps = @($rows | Select-Object -ExpandProperty Application -ErrorAction SilentlyContinue | Select-Object -Unique)
-        (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' }))
+        (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' })), $(if ($users.Count) { 'warn' } else { 'ok' })
     }
     # Playbooks need the MCP sign-in, so this card waits for the user instead of showing Loading.
     if ($Data.ContainsKey('playbooks') -or $Errors.ContainsKey('playbooks')) {
-        & $card 'playbooks' 'Playbooks' 'Playbooks' {
+        & $card 'playbooks' 'Playbooks' 'Playbooks' ([char]0xE768) {
             param($rows)
             $sessions = ($rows | ForEach-Object { ConvertTo-Number $_.Sessions } | Measure-Object -Sum).Sum
             $top = @($rows | Sort-Object { ConvertTo-Number $_.Sessions } -Descending | Select-Object -First 1)
             (Format-Count $rows.Count), ('{0} sessions in the period; most run: {1} ({2})' -f (Format-Count $sessions), $top[0].Playbook, $top[0].Sessions)
         }
     }
-    else { [pscustomobject]@{ Key = 'playbooks'; Title = 'Playbooks'; Value = '-'; Note = 'Select to load them from the Perception MCP server (browser sign-in)'; Target = 'Playbooks' } }
-    & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' {
+    else { [pscustomobject]@{ Key = 'playbooks'; Title = 'Playbooks'; Value = '-'; Note = 'Select to load them from the Perception MCP server (browser sign-in)'; Target = 'Playbooks'; Icon = [string][char]0xE768; Tone = 'neutral' } }
+    & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' ([char]0xE81C) {
         param($rows)
-        (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents'
+        (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents', $(if ($rows.Count) { 'warn' } else { 'ok' })
     }
 }
 
@@ -2609,18 +2612,66 @@ function Set-ConsoleStatus {
 # ---------------------------------------------------------------------------------------------
 # Console: window. Same layout and theme as Agent 365 Bulk Actions: navigation on the left, one page at a time on the right.
 # ---------------------------------------------------------------------------------------------
+# The console's colours, light and dark. Every window takes its brushes from the palette of the theme in use, and code that
+# colours an element at run time asks Get-ThemeColor, so both themes stay complete.
+$script:ThemePalette = @{
+    Light = [ordered]@{
+        Ink = '#1F2937'; Muted = '#6B7280'; Label = '#374151'; Soft = '#4B5563'; Line = '#E5E7EB'; Field = '#D1D5DB'
+        Canvas = '#F3F4F6'; Side = '#FAFAFB'; Surface = '#FFFFFF'; Hover = '#ECEEF1'; HeaderBg = '#F9FAFB'; GridLine = '#EEF0F3'
+        RowHover = '#F6F9FD'; RowSelected = '#DCEBFA'; Accent = '#0F6CBD'; AccentFill = '#0F6CBD'; AccentSoft = '#EBF3FC'
+        OkFg = '#107C10'; OkBg = '#E7F4E7'; BadFg = '#C42B1C'; BadBg = '#FDE7E9'; WarnFg = '#8A5300'; WarnBg = '#FFF4CE'; WarnLine = '#E8A317'
+        GrayFg = '#4B5563'; GrayBg = '#EEF0F3'; NoteBg = '#FFF8E1'; NoteLine = '#F2D27A'; NoteInk = '#5B4A12'; Caution = '#B45309'
+    }
+    Dark  = [ordered]@{
+        Ink = '#E6E8EB'; Muted = '#9AA1AB'; Label = '#D3D7DD'; Soft = '#B4BAC3'; Line = '#34373D'; Field = '#4A4F57'
+        Canvas = '#17181B'; Side = '#1D1F23'; Surface = '#232529'; Hover = '#2D3036'; HeaderBg = '#2A2D32'; GridLine = '#2E3136'
+        RowHover = '#2B3038'; RowSelected = '#1E3A5A'; Accent = '#62ABF5'; AccentFill = '#1F7AD1'; AccentSoft = '#1B3550'
+        OkFg = '#7FD07A'; OkBg = '#1D3820'; BadFg = '#FF9A8F'; BadBg = '#4A2222'; WarnFg = '#F7C873'; WarnBg = '#43371C'; WarnLine = '#C98A12'
+        GrayFg = '#C3C8CF'; GrayBg = '#33363C'; NoteBg = '#3A3322'; NoteLine = '#6B5A2A'; NoteInk = '#F1E2B3'; Caution = '#F5B041'
+    }
+}
+$script:Theme = 'Light'
+
+function Get-ThemeColor {
+    param([string]$Name)
+    $script:ThemePalette[$script:Theme][$Name]
+}
+
+# The theme saved for the console: Light, Dark, or System (the Windows app setting), kept in settings.json in the data folder.
+function Get-ConsoleSetting {
+    $path = Join-Path $script:DataRoot 'settings.json'
+    if (Test-Path -LiteralPath $path) { try { return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable } catch { Write-Verbose $_.Exception.Message } }
+    @{}
+}
+
+function Set-ConsoleSetting {
+    param([string]$Name, [object]$Value)
+    $settings = Get-ConsoleSetting
+    $settings[$Name] = $Value
+    $null = New-Item -ItemType Directory -Force -Path $script:DataRoot
+    $settings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:DataRoot 'settings.json') -Encoding utf8
+}
+
+function Resolve-ConsoleTheme {
+    param([string]$Preference = (Get-ConsoleSetting)['Theme'])
+    if ($Preference -in 'Light', 'Dark') { return $Preference }
+    try {
+        $light = Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme' -ErrorAction Stop
+        if ($light -eq 0) { return 'Dark' }
+    } catch { Write-Verbose $_.Exception.Message }
+    'Light'
+}
+
+function Get-ThemeBrushXaml {
+    param([string]$Theme = $script:Theme)
+    ($script:ThemePalette[$Theme].GetEnumerator() | ForEach-Object { '    <SolidColorBrush x:Key="{0}" Color="{1}"/>' -f $_.Key, $_.Value }) -join "`n"
+}
+
 $script:ConsoleStyles = @'
-    <SolidColorBrush x:Key="Ink" Color="#1F2937"/>
-    <SolidColorBrush x:Key="Muted" Color="#6B7280"/>
-    <SolidColorBrush x:Key="Line" Color="#E5E7EB"/>
-    <SolidColorBrush x:Key="Accent" Color="#0F6CBD"/>
-    <SolidColorBrush x:Key="AccentSoft" Color="#EBF3FC"/>
-    <SolidColorBrush x:Key="Canvas" Color="#F3F4F6"/>
-    <SolidColorBrush x:Key="Side" Color="#FAFAFB"/>
-    <SolidColorBrush x:Key="Hover" Color="#ECEEF1"/>
+BRUSHES
     <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
     <Style x:Key="Btn" TargetType="Button">
-      <Setter Property="Foreground" Value="#1F2937"/><Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="#D1D5DB"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="BorderBrush" Value="{StaticResource Field}"/>
       <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,7"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Margin" Value="0,0,8,0"/>
       <Setter Property="Template">
@@ -2639,7 +2690,7 @@ $script:ConsoleStyles = @'
       </Setter>
     </Style>
     <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource Btn}">
-      <Setter Property="Background" Value="#0F6CBD"/><Setter Property="BorderBrush" Value="#0F6CBD"/><Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="{StaticResource AccentFill}"/><Setter Property="BorderBrush" Value="{StaticResource AccentFill}"/><Setter Property="Foreground" Value="White"/>
     </Style>
     <Style x:Key="IconBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
       <Setter Property="Padding" Value="9,7"/><Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Normal"/>
@@ -2652,8 +2703,8 @@ $script:ConsoleStyles = @'
             <Grid>
               <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="12,8">
                 <StackPanel Orientation="Horizontal">
-                  <TextBlock x:Name="ic" Text="{TemplateBinding Tag}" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="#4B5563" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                  <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="#374151" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="ic" Text="{TemplateBinding Tag}" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Soft}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                  <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="{StaticResource Label}" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 </StackPanel>
               </Border>
               <Border x:Name="mark" Width="3" HorizontalAlignment="Left" Margin="0,8" CornerRadius="2" Background="{StaticResource Accent}" Visibility="Hidden"/>
@@ -2695,14 +2746,16 @@ $script:ConsoleStyles = @'
       <Setter Property="Foreground" Value="{StaticResource Accent}"/><Setter Property="TextDecorations" Value="{x:Null}"/><Setter Property="Cursor" Value="Help"/>
       <Setter Property="ToolTipService.ShowDuration" Value="60000"/><Setter Property="ToolTipService.InitialShowDelay" Value="200"/>
     </Style>
-    <Style TargetType="ToolTip"><Setter Property="MaxWidth" Value="480"/></Style>
+    <Style TargetType="ToolTip">
+      <Setter Property="MaxWidth" Value="480"/><Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+    </Style>
     <Style x:Key="CellText" TargetType="TextBlock">
       <Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="VerticalAlignment" Value="Center"/>
       <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
       <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="ToolTip" Value="{x:Null}"/></Trigger></Style.Triggers>
     </Style>
     <Style TargetType="DataGridColumnHeader">
-      <Setter Property="Background" Value="#F9FAFB"/><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Background" Value="{StaticResource HeaderBg}"/><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="12"/>
       <Setter Property="Padding" Value="10,7"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="0,0,1,1"/>
     </Style>
     <Style TargetType="DataGridCell">
@@ -2715,26 +2768,183 @@ $script:ConsoleStyles = @'
         </Setter.Value>
       </Setter>
       <Style.Triggers>
-        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#DCEBFA"/><Setter Property="Foreground" Value="{StaticResource Ink}"/></Trigger>
+        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="{StaticResource RowSelected}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/></Trigger>
       </Style.Triggers>
     </Style>
     <Style TargetType="DataGridRow">
-      <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#F6F9FD"/></Trigger></Style.Triggers>
+      <Setter Property="Background" Value="{StaticResource Surface}"/>
+      <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource RowHover}"/></Trigger></Style.Triggers>
     </Style>
-    <Style TargetType="TextBox"><Setter Property="Padding" Value="8,6"/><Setter Property="BorderBrush" Value="#D1D5DB"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
-    <Style TargetType="ComboBox"><Setter Property="Padding" Value="8,5"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Padding" Value="8,6"/><Setter Property="BorderBrush" Value="{StaticResource Field}"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="CaretBrush" Value="{StaticResource Ink}"/>
+    </Style>
     <Style TargetType="DataGrid">
       <Setter Property="IsReadOnly" Value="True"/><Setter Property="AutoGenerateColumns" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
-      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#EEF0F3"/><Setter Property="BorderBrush" Value="#E5E7EB"/>
-      <Setter Property="Background" Value="White"/><Setter Property="RowHeight" Value="28"/><Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="{StaticResource GridLine}"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="RowHeight" Value="28"/><Setter Property="CanUserAddRows" Value="False"/>
       <Setter Property="SelectionMode" Value="Single"/><Setter Property="EnableRowVirtualization" Value="True"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="RowBackground" Value="{StaticResource Surface}"/>
+      <Setter Property="VerticalGridLinesBrush" Value="{StaticResource GridLine}"/>
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="BorderBrush" Value="{StaticResource Field}"/>
+    </Style>
+    <Style TargetType="CheckBox"><Setter Property="Foreground" Value="{StaticResource Ink}"/></Style>
+    <Style TargetType="ContextMenu">
+      <Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+    </Style>
+    <Style TargetType="TabControl">
+      <Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="Padding" Value="0"/>
+    </Style>
+    <Style TargetType="TabItem">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabItem">
+            <Border x:Name="bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Padding="14,8" Margin="0,0,2,0">
+              <ContentPresenter ContentSource="Header" TextElement.Foreground="{TemplateBinding Foreground}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource Hover}"/></Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/><Setter Property="Foreground" Value="{StaticResource Accent}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ComboToggle" TargetType="ToggleButton">
+      <Setter Property="Focusable" Value="False"/><Setter Property="ClickMode" Value="Press"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="bd" Background="{StaticResource Surface}" BorderBrush="{StaticResource Field}" BorderThickness="1" CornerRadius="6">
+              <TextBlock Text="&#xE70D;" FontFamily="{StaticResource Icons}" FontSize="10" Foreground="{StaticResource Muted}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Muted}"/></Trigger>
+              <Trigger Property="IsChecked" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="MinHeight" Value="30"/><Setter Property="Padding" Value="10,4,28,4"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Style="{StaticResource ComboToggle}" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
+              <ContentPresenter IsHitTestVisible="False" Margin="{TemplateBinding Padding}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
+              <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="6" Margin="0,2,0,0"
+                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer Margin="2"><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Padding" Value="10,6"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="4" Padding="{TemplateBinding Padding}"><ContentPresenter/></Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource Hover}"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource AccentSoft}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ScrollThumb" TargetType="Thumb">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Thumb"><Border x:Name="bd" Background="{StaticResource Field}" CornerRadius="4"/>
+            <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource Muted}"/></Trigger></ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ScrollPage" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/><Setter Property="IsTabStop" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Background" Value="Transparent"/><Setter Property="Width" Value="12"/><Setter Property="MinWidth" Value="12"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Border Background="{TemplateBinding Background}" Padding="2">
+              <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageUpCommand"/></Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageDownCommand"/></Track.IncreaseRepeatButton>
+                <Track.Thumb><Thumb Style="{StaticResource ScrollThumb}"/></Track.Thumb>
+              </Track>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Width" Value="Auto"/><Setter Property="MinWidth" Value="0"/><Setter Property="Height" Value="12"/><Setter Property="MinHeight" Value="12"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="ScrollBar">
+                <Border Background="{TemplateBinding Background}" Padding="2">
+                  <Track x:Name="PART_Track" IsDirectionReversed="False">
+                    <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageLeftCommand"/></Track.DecreaseRepeatButton>
+                    <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource ScrollPage}" Command="ScrollBar.PageRightCommand"/></Track.IncreaseRepeatButton>
+                    <Track.Thumb><Thumb Style="{StaticResource ScrollThumb}"/></Track.Thumb>
+                  </Track>
+                </Border>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="Search" TargetType="TextBox">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Background" Value="{StaticResource Surface}"/><Setter Property="BorderBrush" Value="{StaticResource Field}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource Ink}"/><Setter Property="Height" Value="30"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="6">
+              <Grid Margin="10,0,8,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock x:Name="hint" Grid.Column="1" Text="{TemplateBinding Tag}" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False"/>
+                <ScrollViewer x:Name="PART_ContentHost" Grid.Column="1" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="Text" Value=""><Setter TargetName="hint" Property="Visibility" Value="Visible"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 '@
 
 $script:MainXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Microsoft Perception Operation Console" Width="1440" Height="860" MinWidth="1100" MinHeight="600" WindowStartupLocation="CenterScreen"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -2743,7 +2953,7 @@ STYLES
       <DockPanel>
         <Border DockPanel.Dock="Top" Height="56" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="18,0">
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Border Width="30" Height="30" CornerRadius="7" Background="{StaticResource Accent}" Margin="0,0,10,0">
+            <Border Width="30" Height="30" CornerRadius="7" Background="{StaticResource AccentFill}" Margin="0,0,10,0">
               <TextBlock Text="&#xE9D9;" FontFamily="{StaticResource Icons}" FontSize="15" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <StackPanel VerticalAlignment="Center">
@@ -2754,10 +2964,10 @@ STYLES
         </Border>
         <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="18,10">
           <StackPanel>
-            <Border HorizontalAlignment="Left" Background="#E7F4E7" CornerRadius="9" Padding="7,1">
+            <Border HorizontalAlignment="Left" Background="{StaticResource OkBg}" CornerRadius="9" Padding="7,1">
               <StackPanel Orientation="Horizontal">
-                <Ellipse Width="7" Height="7" Fill="#107C10" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                <TextBlock Text="Signed in" FontSize="12" FontWeight="SemiBold" Foreground="#107C10"/>
+                <Ellipse Width="7" Height="7" Fill="{StaticResource OkFg}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                <TextBlock Text="Signed in" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OkFg}"/>
               </StackPanel>
             </Border>
             <TextBlock x:Name="Account" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
@@ -2775,11 +2985,11 @@ STYLES
           <RadioButton x:Name="NavPlaybooks" Content="Playbooks" Tag="&#xE768;" GroupName="nav" Style="{StaticResource Nav}"/>
           <Button x:Name="RunsButton" Style="{StaticResource NavButton}" Visibility="Collapsed" ToolTip="Sessions started from this console, with their status and results">
             <DockPanel>
-              <TextBlock DockPanel.Dock="Left" Text="&#xE916;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="#4B5563" VerticalAlignment="Center" Margin="0,0,12,0"/>
+              <TextBlock DockPanel.Dock="Left" Text="&#xE916;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Soft}" VerticalAlignment="Center" Margin="0,0,12,0"/>
               <Border x:Name="RunsBadgeBox" DockPanel.Dock="Right" Background="{StaticResource AccentSoft}" CornerRadius="9" Padding="7,1" Visibility="Collapsed">
                 <TextBlock x:Name="RunsBadge" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/>
               </Border>
-              <TextBlock Text="Runs" Foreground="#374151" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              <TextBlock Text="Runs" Foreground="{StaticResource Label}" FontWeight="SemiBold" VerticalAlignment="Center"/>
             </DockPanel>
           </Button>
           <TextBlock Text="HEALTH" Style="{StaticResource NavGroup}"/>
@@ -2787,30 +2997,31 @@ STYLES
         </StackPanel>
       </DockPanel>
     </Border>
-    <Border DockPanel.Dock="Top" Height="56" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="20,0">
+    <Border DockPanel.Dock="Top" Height="56" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="20,0">
       <DockPanel VerticalAlignment="Center">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock x:Name="UpdatedText" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0"/>
           <ComboBox x:Name="Period" Width="120" Margin="0,0,8,0" SelectedIndex="1" ToolTip="The period every page reads">
             <ComboBoxItem Content="Last 1 day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
           </ComboBox>
+          <Button x:Name="ThemeButton" Style="{StaticResource IconBtn}"/>
           <Button x:Name="Refresh" Content="&#xE72C;" Style="{StaticResource IconBtn}" ToolTip="Refresh"/>
           <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock Text="&#xE774;" FontFamily="{StaticResource Icons}" FontSize="15" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
           <ComboBox x:Name="TenantPick" Width="300" Height="30" VerticalAlignment="Center" DisplayMemberPath="Label" ToolTip="The tenant this console works in. Choose another, or Add tenant..., to open the console for it."/>
-          <Border x:Name="RunModeBadge" Visibility="Collapsed" Background="#FFF4CE" CornerRadius="10" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="Run mode is on: the Playbooks page can start sessions, which are billed">
+          <Border x:Name="RunModeBadge" Visibility="Collapsed" Background="{StaticResource WarnBg}" CornerRadius="10" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="Run mode is on: the Playbooks page can start sessions, which are billed">
             <StackPanel Orientation="Horizontal">
-              <TextBlock Text="&#xE768;" FontFamily="{StaticResource Icons}" FontSize="11" Foreground="#8A5300" VerticalAlignment="Center" Margin="0,0,5,0"/>
-              <TextBlock Text="Run mode" FontSize="12" FontWeight="SemiBold" Foreground="#8A5300"/>
+              <TextBlock Text="&#xE768;" FontFamily="{StaticResource Icons}" FontSize="11" Foreground="{StaticResource WarnFg}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+              <TextBlock Text="Run mode" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource WarnFg}"/>
             </StackPanel>
           </Border>
         </StackPanel>
       </DockPanel>
     </Border>
     <ProgressBar x:Name="WorkBar" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Visibility="Hidden" Foreground="{StaticResource Accent}" Background="Transparent" BorderThickness="0"/>
-    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="20,6">
+    <Border DockPanel.Dock="Bottom" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="20,6">
       <DockPanel>
         <TextBlock x:Name="WorkText" DockPanel.Dock="Right" Foreground="{StaticResource Muted}"/>
         <TextBlock x:Name="StatusText" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
@@ -2830,12 +3041,12 @@ STYLES
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="SessionPlaybooks" Content="Load playbooks" Style="{StaticResource Btn}"/>
-            <Button x:Name="OpenSession" Content="Details..." Style="{StaticResource Btn}"/>
             <Button x:Name="OpenDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
-            <Button x:Name="ExportSessions" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+            <Button x:Name="ExportSessions" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the sessions shown to a CSV file"/>
+            <Button x:Name="OpenSession" Content="Details..." Style="{StaticResource BtnAccent}" Margin="0"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
-            <TextBox x:Name="SessionSearch" Width="280" Margin="0,0,10,0" ToolTip="Search every column"/>
+            <TextBox x:Name="SessionSearch" Width="300" Margin="0,0,10,0" Style="{StaticResource Search}" Tag="Search sessions" ToolTip="Search every column"/>
             <ComboBox x:Name="SessionInitiation" Width="260" SelectedIndex="0">
               <ComboBoxItem Content="All"/><ComboBoxItem Content="Started by a user"/><ComboBoxItem Content="Automated or started by another agent"/>
             </ComboBox>
@@ -2849,17 +3060,33 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Each Perception agent with its identity, risk and activity in the last 30 days. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-            <Button x:Name="AgentActivity" Content="Its activity" Style="{StaticResource Btn}"/>
-            <Button x:Name="AgentSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
-            <Button x:Name="AgentRisks" Content="Its risks" Style="{StaticResource Btn}"/>
-            <Button x:Name="AgentExport" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+            <Button x:Name="AgentExport" Content="&#xE896;" Style="{StaticResource IconBtn}" Margin="0" ToolTip="Export the agents shown to a CSV file"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
-            <TextBox x:Name="AgentSearch" Width="280" ToolTip="Search every column"/>
+            <TextBox x:Name="AgentSearch" Width="300" Style="{StaticResource Search}" Tag="Search agents" ToolTip="Search every column"/>
+            <TextBlock x:Name="AgentCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
-        <TextBlock x:Name="AgentCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
-        <DataGrid x:Name="AgentDetail" DockPanel.Dock="Bottom" Height="240" Margin="0,10,0,0"/>
+        <Border DockPanel.Dock="Right" Width="380" Margin="14,0,0,0" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8">
+          <DockPanel>
+            <Border DockPanel.Dock="Top" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,12">
+              <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="&#xE99A;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Accent}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <TextBlock x:Name="AgentPanelTitle" Text="Select an agent" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Ink}" TextTrimming="CharacterEllipsis" MaxWidth="320"/>
+                </StackPanel>
+                <WrapPanel Margin="0,10,0,0">
+                  <Button x:Name="AgentSessions" Content="Its sessions" Style="{StaticResource Btn}" Margin="0,0,6,0" Padding="10,5" IsEnabled="False"/>
+                  <Button x:Name="AgentActivity" Content="Its activity" Style="{StaticResource Btn}" Margin="0,0,6,0" Padding="10,5" IsEnabled="False"/>
+                  <Button x:Name="AgentRisks" Content="Its risks" Style="{StaticResource BtnAccent}" Margin="0" Padding="10,5" IsEnabled="False"/>
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+            <StackPanel x:Name="AgentFacts" DockPanel.Dock="Top" Margin="16,4,16,8"/>
+            <TextBlock DockPanel.Dock="Top" Text="ALL FIELDS" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Muted}" Margin="16,6,16,6"/>
+            <DataGrid x:Name="AgentDetail" BorderThickness="0,1,0,0" Margin="0"/>
+          </DockPanel>
+        </Border>
         <DataGrid x:Name="AgentGrid"/>
       </DockPanel>
       <DockPanel x:Name="PagePlaybooks" Visibility="Collapsed">
@@ -2867,14 +3094,14 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Every Perception playbook, the agents and inputs it takes, and how often it ran in the period. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Every Perception playbook with the agents it runs and the inputs it takes, and how many sessions in the period ran it, started by a person or automatically. Read from the Perception MCP server with its read tools only, after a sign-in in the browser; no hunting or audit record names the playbook."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-            <Button x:Name="PlaybookRun" Content="Run playbook..." Style="{StaticResource BtnAccent}" Visibility="Collapsed"/>
             <Button x:Name="PlaybookLoad" Content="Load playbooks" Style="{StaticResource Btn}"/>
             <Button x:Name="PlaybookSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
             <Button x:Name="PlaybookOpen" Content="Open in Defender" Style="{StaticResource Btn}"/>
-            <Button x:Name="PlaybookExport" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+            <Button x:Name="PlaybookExport" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the playbooks shown to a CSV file"/>
+            <Button x:Name="PlaybookRun" Content="Run playbook..." Style="{StaticResource BtnAccent}" Margin="0" Visibility="Collapsed"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
-            <TextBox x:Name="PlaybookSearch" Width="280" ToolTip="Search every column, for example an agent name"/>
+            <TextBox x:Name="PlaybookSearch" Width="300" Style="{StaticResource Search}" Tag="Search playbooks" ToolTip="Search every column, for example an agent name"/>
           </StackPanel>
         </DockPanel>
         <TextBlock x:Name="PlaybookCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
@@ -2884,18 +3111,18 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Text="Activity" Style="{StaticResource PageTitle}"/>
         <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What the agents did in the period, one view at a time. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-          <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
-          <Button x:Name="ActivityCalls" DockPanel.Dock="Right" Content="Calls..." Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Every call behind the selected row, with its session"/>
+          <Button x:Name="ActivityCalls" DockPanel.Dock="Right" Content="Calls..." Style="{StaticResource BtnAccent}" Margin="0" Visibility="Collapsed" ToolTip="Every call behind the selected row, with its session"/>
+          <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the rows shown to a CSV file"/>
           <StackPanel Orientation="Horizontal">
             <ComboBox x:Name="ActivityView" Width="260" Margin="0,0,10,0"/>
             <ComboBox x:Name="ActivityAgent" Width="240" Margin="0,0,10,0"/>
-            <TextBox x:Name="ActivitySearch" Width="240" ToolTip="Search every column"/>
+            <TextBox x:Name="ActivitySearch" Width="260" Style="{StaticResource Search}" Tag="Search" ToolTip="Search every column"/>
           </StackPanel>
         </DockPanel>
         <TextBlock x:Name="ActivityCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <TextBlock x:Name="ActivityNote" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
-        <Border x:Name="ActivityEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
-          <TextBlock x:Name="ActivityEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
+        <Border x:Name="ActivityEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="{StaticResource NoteBg}" BorderBrush="{StaticResource NoteLine}" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
+          <TextBlock x:Name="ActivityEmpty" Foreground="{StaticResource NoteInk}" TextWrapping="Wrap"/>
         </Border>
         <DataGrid x:Name="ActivityGrid"/>
       </DockPanel>
@@ -2903,17 +3130,17 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Text="Changes" Style="{StaticResource PageTitle}"/>
         <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What changed in the tenant because of Perception agents. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What changed in the tenant because of Perception agents: Entra, Conditional Access, PIM and Intune changes they made, the actions they submitted or decided, who decided them and whether they changed Azure, the Conditional Access policies they created, changed or deleted, and who set up agents and gave them roles."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-          <Button x:Name="ChangesExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          <Button x:Name="ChangesExport" DockPanel.Dock="Right" Content="&#xE896;" Style="{StaticResource IconBtn}" Margin="0" ToolTip="Export the rows shown to a CSV file"/>
           <StackPanel Orientation="Horizontal">
             <ComboBox x:Name="ChangesView" Width="260" Margin="0,0,10,0"/>
             <ComboBox x:Name="ChangesAgent" Width="240" Margin="0,0,10,0"/>
-            <TextBox x:Name="ChangesSearch" Width="240" ToolTip="Search every column"/>
+            <TextBox x:Name="ChangesSearch" Width="260" Style="{StaticResource Search}" Tag="Search" ToolTip="Search every column"/>
           </StackPanel>
         </DockPanel>
         <TextBlock x:Name="ChangesCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <TextBlock x:Name="ChangesNote" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
-        <Border x:Name="ChangesEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
-          <TextBlock x:Name="ChangesEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
+        <Border x:Name="ChangesEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="{StaticResource NoteBg}" BorderBrush="{StaticResource NoteLine}" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
+          <TextBlock x:Name="ChangesEmpty" Foreground="{StaticResource NoteInk}" TextWrapping="Wrap"/>
         </Border>
         <DataGrid x:Name="ChangesGrid"/>
       </DockPanel>
@@ -2934,7 +3161,7 @@ STYLES
 $script:SessionXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Session" Width="1300" Height="800" MinWidth="900" MinHeight="500" WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -2947,11 +3174,12 @@ STYLES
       </StackPanel>
       <StackPanel>
         <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
-        <TextBlock x:Name="SubHeading" Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+        <WrapPanel x:Name="HeaderLabels" Margin="0,8,0,0"/>
+        <TextBlock x:Name="SubHeading" Foreground="{StaticResource Muted}" Margin="0,6,0,0" TextWrapping="Wrap"/>
       </StackPanel>
     </DockPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
-    <TabControl x:Name="Tabs" Background="White">
+    <TabControl x:Name="Tabs" Background="{StaticResource Surface}">
       <TabItem Header="Summary"><DataGrid x:Name="SummaryGrid" Margin="8"/></TabItem>
       <TabItem x:Name="OutputsTab" Header="Outputs">
         <DockPanel Margin="8">
@@ -2970,7 +3198,7 @@ STYLES
       <TabItem Header="Timeline">
         <DockPanel Margin="8">
           <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
-            <TextBox x:Name="TimelineSearch" Width="280" Margin="0,0,10,0" ToolTip="Search every column"/>
+            <TextBox x:Name="TimelineSearch" Width="280" Margin="0,0,10,0" Style="{StaticResource Search}" Tag="Search the timeline" ToolTip="Search every column"/>
             <ComboBox x:Name="TimelineSource" Width="260"/>
             <TextBlock x:Name="TimelineCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
@@ -2986,7 +3214,7 @@ STYLES
               <Button x:Name="ExportTranscript" Content="Export transcript" Style="{StaticResource Btn}" Margin="0"/>
             </StackPanel>
             <StackPanel Orientation="Horizontal">
-              <TextBox x:Name="TranscriptSearch" Width="260" Margin="0,0,10,0" ToolTip="Search every column"/>
+              <TextBox x:Name="TranscriptSearch" Width="260" Margin="0,0,10,0" Style="{StaticResource Search}" Tag="Search the transcript" ToolTip="Search every column"/>
               <ComboBox x:Name="TranscriptType" Width="180" Margin="0,0,10,0"/>
               <CheckBox x:Name="HideUsage" Content="Hide usage markers" IsChecked="True" VerticalAlignment="Center"/>
               <TextBlock x:Name="TranscriptCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
@@ -3004,7 +3232,7 @@ STYLES
 $script:CallsXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Tool calls" Width="1200" Height="700" MinWidth="800" MinHeight="400" WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -3020,7 +3248,7 @@ STYLES
       </StackPanel>
     </DockPanel>
     <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
-      <TextBox x:Name="CallSearch" Width="280" ToolTip="Search every column"/>
+      <TextBox x:Name="CallSearch" Width="280" Style="{StaticResource Search}" Tag="Search calls" ToolTip="Search every column"/>
       <TextBlock x:Name="CallCount" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
     </StackPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
@@ -3032,7 +3260,7 @@ STYLES
 $script:RunsXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Runs" Width="1100" Height="520" MinWidth="700" MinHeight="320" WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -3057,7 +3285,7 @@ STYLES
 $script:RunXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Run a playbook" Width="760" Height="740" MinWidth="560" MinHeight="560" WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -3072,20 +3300,20 @@ STYLES
       <Button x:Name="RunClose" Content="Close" Style="{StaticResource Btn}" Margin="0"/>
     </StackPanel>
     <StackPanel>
-      <TextBlock Text="Playbook" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
+      <TextBlock Text="Playbook" FontWeight="SemiBold" Foreground="{StaticResource Label}" Margin="0,0,0,4"/>
       <ComboBox x:Name="RunPlaybook" DisplayMemberPath="Playbook" Height="30"/>
-      <TextBlock x:Name="RunDescription" Foreground="#4B5563" TextWrapping="Wrap" Margin="0,6,0,12"/>
-      <TextBlock x:Name="RunSubscriptionLabel" Text="Azure subscription" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4" Visibility="Collapsed"/>
+      <TextBlock x:Name="RunDescription" Foreground="{StaticResource Soft}" TextWrapping="Wrap" Margin="0,6,0,12"/>
+      <TextBlock x:Name="RunSubscriptionLabel" Text="Azure subscription" FontWeight="SemiBold" Foreground="{StaticResource Label}" Margin="0,0,0,4" Visibility="Collapsed"/>
       <ComboBox x:Name="RunSubscription" DisplayMemberPath="Label" Height="30" Margin="0,0,0,10" Visibility="Collapsed" ToolTip="The subscriptions your account sees in this tenant, from Azure Resource Manager"/>
-      <TextBlock x:Name="RunKindLabel" Text="Input type" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,0,4"/>
+      <TextBlock x:Name="RunKindLabel" Text="Input type" FontWeight="SemiBold" Foreground="{StaticResource Label}" Margin="0,0,0,4"/>
       <ComboBox x:Name="RunKind" DisplayMemberPath="Name" Height="30" ToolTip="What the session works on. A playbook that takes more than one kind, such as incidents or alerts, lists each here."/>
-      <TextBlock x:Name="RunPickLabel" Text="Recent items" FontWeight="SemiBold" Foreground="#374151" Margin="0,10,0,4"/>
-      <TextBox x:Name="RunSearch" Height="28" ToolTip="Type any part of the title, id, severity or date; every word must match"/>
+      <TextBlock x:Name="RunPickLabel" Text="Recent items" FontWeight="SemiBold" Foreground="{StaticResource Label}" Margin="0,10,0,4"/>
+      <TextBox x:Name="RunSearch" Style="{StaticResource Search}" Tag="Search recent items" ToolTip="Type any part of the title, id, severity or date; every word must match"/>
       <ListBox x:Name="RunPick" DisplayMemberPath="Label" Height="170" Margin="0,6,0,0" ToolTip="Recent items of this kind; choosing one fills in its id below"/>
-      <TextBlock x:Name="RunValueLabel" Text="Id" FontWeight="SemiBold" Foreground="#374151" Margin="0,10,0,4"/>
+      <TextBlock x:Name="RunValueLabel" Text="Id" FontWeight="SemiBold" Foreground="{StaticResource Label}" Margin="0,10,0,4"/>
       <TextBox x:Name="RunValue" Height="30" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
       <TextBlock x:Name="RunPickNote" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
-      <TextBlock x:Name="RunNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,12,0,0"/>
+      <TextBlock x:Name="RunNote" Foreground="{StaticResource Caution}" TextWrapping="Wrap" Margin="0,12,0,0"/>
     </StackPanel>
   </DockPanel>
 </Window>
@@ -3094,7 +3322,7 @@ STYLES
 $script:TenantXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Add tenant" Width="520" Height="260" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
-        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
 STYLES
   </Window.Resources>
@@ -3109,7 +3337,7 @@ STYLES
     </StackPanel>
     <StackPanel>
       <TextBox x:Name="TenantInput" Height="30" ToolTip="For example contoso.onmicrosoft.com or the tenant GUID"/>
-      <TextBlock x:Name="TenantNote" Foreground="#B45309" TextWrapping="Wrap" Margin="0,8,0,0"/>
+      <TextBlock x:Name="TenantNote" Foreground="{StaticResource Caution}" TextWrapping="Wrap" Margin="0,8,0,0"/>
     </StackPanel>
   </DockPanel>
 </Window>
@@ -3117,7 +3345,11 @@ STYLES
 
 function New-ConsoleWindow {
     param([string]$Xaml)
-    [Windows.Markup.XamlReader]::Parse($Xaml.Replace('STYLES', $script:ConsoleStyles))
+    $win = [Windows.Markup.XamlReader]::Parse($Xaml.Replace('STYLES', $script:ConsoleStyles.Replace('BRUSHES', (Get-ThemeBrushXaml))))
+    $win.Background = $win.FindResource('Canvas')
+    $win.Foreground = $win.FindResource('Ink')
+    if ($script:Theme -eq 'Dark') { $win.Add_SourceInitialized({ param($w) try { [PerceptionAudit.ToneConverter]::UseDarkTitleBar((New-Object Windows.Interop.WindowInteropHelper $w).Handle) } catch { Write-Verbose $_.Exception.Message } }) }
+    $win
 }
 
 # Every named element of a window, by name.
@@ -3189,7 +3421,9 @@ function Set-GridSort {
 # Status and risk values shown as coloured labels: the tone of a value, and the label colours for each tone.
 $script:ToneConverterSource = @'
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows.Data;
 using System.Windows.Media;
 namespace PerceptionAudit {
@@ -3205,20 +3439,18 @@ namespace PerceptionAudit {
         }
         private static Brush Make(string hex) { uint v = System.Convert.ToUInt32(hex.TrimStart('#'), 16); if (hex.Length == 7) v |= 0xFF000000; SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v)); b.Freeze(); return b; }
         private static readonly Brush None = Make("#00000000");
-        private static readonly Brush OkBg = Make("#E7F4E7"), OkFg = Make("#107C10"), BadBg = Make("#FDE7E9"), BadFg = Make("#C42B1C");
-        private static readonly Brush WarnBg = Make("#FFF4CE"), WarnFg = Make("#8A5300"), RunBg = Make("#EBF3FC"), RunFg = Make("#0F6CBD");
-        private static readonly Brush GrayBg = Make("#EEF0F3"), GrayFg = Make("#4B5563");
+        private static readonly Dictionary<string, Brush> Palette = new Dictionary<string, Brush>();
+        // The label colours of the theme in use, by tone and part: ok-bg, ok-fg, bad-bg and so on.
+        public static void SetColor(string key, string hex) { Palette[key] = Make(hex); }
+        public static Brush Get(string tone, bool bg) { if (tone == "accent") tone = "run"; Brush b; return Palette.TryGetValue(tone + (bg ? "-bg" : "-fg"), out b) ? b : (bg ? None : Brushes.Gray); }
         public object Convert(object value, Type targetType, object parameter, CultureInfo culture) {
             bool bg = "bg".Equals(parameter);
-            switch (Tone(value)) {
-                case "ok": return bg ? OkBg : OkFg;
-                case "bad": return bg ? BadBg : BadFg;
-                case "warn": return bg ? WarnBg : WarnFg;
-                case "run": return bg ? RunBg : RunFg;
-                case "neutral": return bg ? GrayBg : GrayFg;
-                default: return bg ? None : GrayFg;
-            }
+            string tone = Tone(value);
+            if (tone.Length == 0) return bg ? None : Get("neutral", false);
+            return Get(tone, bg);
         }
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+        public static void UseDarkTitleBar(IntPtr hwnd) { int on = 1; DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int)); }
         public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) { throw new NotSupportedException(); }
     }
 }
@@ -3227,8 +3459,19 @@ namespace PerceptionAudit {
 function Initialize-ToneConverter {
     if ('PerceptionAudit.ToneConverter' -as [type]) { return }
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-    $refs = @([Windows.Data.IValueConverter].Assembly.Location, [Windows.Media.Brush].Assembly.Location, [Windows.DependencyObject].Assembly.Location, 'System.Xaml')
+    $refs = @([Windows.Data.IValueConverter].Assembly.Location, [Windows.Media.Brush].Assembly.Location, [Windows.DependencyObject].Assembly.Location, 'System.Xaml', 'System.Collections', 'System.Runtime.InteropServices')
     Add-Type -TypeDefinition $script:ToneConverterSource -ReferencedAssemblies $refs
+}
+
+# The label colours follow the theme: green, red, amber, blue and grey on a soft background of the same colour.
+function Set-ToneColors {
+    $map = @{ ok = 'Ok'; bad = 'Bad'; warn = 'Warn'; neutral = 'Gray' }
+    foreach ($k in $map.Keys) {
+        [PerceptionAudit.ToneConverter]::SetColor("$k-fg", (Get-ThemeColor "$($map[$k])Fg"))
+        [PerceptionAudit.ToneConverter]::SetColor("$k-bg", (Get-ThemeColor "$($map[$k])Bg"))
+    }
+    [PerceptionAudit.ToneConverter]::SetColor('run-fg', (Get-ThemeColor 'Accent'))
+    [PerceptionAudit.ToneConverter]::SetColor('run-bg', (Get-ThemeColor 'AccentSoft'))
 }
 
 # Columns shown as coloured labels, and words a column header keeps as written.
@@ -3314,7 +3557,66 @@ function Enable-GridSorting {
             $sort = $s.Tag
             if ($sort -is [hashtable] -and @($s.Columns | Where-Object SortMemberPath -eq $sort.Member).Count) { Set-GridSort -Grid $s -Member $sort.Member -Direction $sort.Direction }
         })
+        Enable-RowMenu -Grid $grid
     }
+}
+
+# A right-click menu on a grid's rows: the page's actions for the row, then Copy value and Copy row. The right-click selects the
+# row under the pointer first, and the menu lists only the actions whose buttons are shown and enabled.
+function Enable-RowMenu {
+    param([object]$Grid)
+    $menu = New-Object Windows.Controls.ContextMenu
+    $menu.Tag = @{ Grid = $Grid; Actions = @(); Column = ''; Item = $null }
+    $Grid.ContextMenu = $menu
+    $Grid.Add_PreviewMouseRightButtonDown({
+            param($s, $e)
+            $node = $e.OriginalSource
+            while ($node -and -not ($node -is [Windows.Controls.DataGridCell]) -and $node -isnot [Windows.Controls.DataGrid]) {
+                $node = if ($node -is [Windows.Media.Visual] -or $node -is [Windows.Media.Media3D.Visual3D]) { [Windows.Media.VisualTreeHelper]::GetParent($node) } else { $null }
+            }
+            $state = $s.ContextMenu.Tag
+            $state.Column = ''; $state.Item = $null
+            if ($node -is [Windows.Controls.DataGridCell]) {
+                $state.Column = "$($node.Column.SortMemberPath)"
+                $state.Item = $node.DataContext
+                $s.SelectedItem = $node.DataContext
+            }
+        })
+    $menu.Add_Opened({
+            param($m)
+            $m.Items.Clear()
+            $state = $m.Tag
+            if ($null -eq $state.Item) { $state.Item = $state.Grid.SelectedItem }
+            foreach ($a in @($state.Actions)) {
+                if ($a.Button.Visibility -ne 'Visible' -or -not $a.Button.IsEnabled) { continue }
+                $mi = New-Object Windows.Controls.MenuItem -Property @{ Header = $a.Header; Tag = $a.Button }
+                $mi.Add_Click({ param($i) $i.Tag.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) })
+                [void]$m.Items.Add($mi)
+            }
+            if ($m.Items.Count) { [void]$m.Items.Add((New-Object Windows.Controls.Separator)) }
+            $copyValue = New-Object Windows.Controls.MenuItem -Property @{ Header = 'Copy value'; IsEnabled = [bool]($state.Item -and $state.Column) }
+            $copyValue.Add_Click({ param($i) $st = $i.Parent.Tag; Set-Clipboard -Value (Get-RowCopyText -Item $st.Item -Column $st.Column) })
+            $copyRow = New-Object Windows.Controls.MenuItem -Property @{ Header = 'Copy row'; IsEnabled = [bool]$state.Item }
+            $copyRow.Add_Click({ param($i) $st = $i.Parent.Tag; Set-Clipboard -Value (Get-RowCopyText -Item $st.Item) })
+            [void]$m.Items.Add($copyValue)
+            [void]$m.Items.Add($copyRow)
+        })
+}
+
+# The page actions a grid's right-click menu offers: each is the menu text and the button it presses.
+function Set-RowActions {
+    param([object]$Grid, [object[]]$Actions)
+    # PowerShell unrolls a list that holds one pair into the pair itself.
+    if ($Actions.Count -eq 2 -and $Actions[0] -is [string]) { $Actions = @(, $Actions) }
+    $Grid.ContextMenu.Tag.Actions = @($Actions | ForEach-Object { [pscustomobject]@{ Header = $_[0]; Button = $_[1] } })
+}
+
+# One value of a row, or the whole row as Name: value lines, for the clipboard.
+function Get-RowCopyText {
+    param([object]$Item, [string]$Column)
+    if ($null -eq $Item) { return '' }
+    if ($Column) { return ConvertTo-ListText $Item.$Column }
+    (@($Item.PSObject.Properties | ForEach-Object { '{0}: {1}' -f $_.Name, (ConvertTo-ListText $_.Value) }) -join [Environment]::NewLine)
 }
 
 # The rows of a grid in the order shown, so an export follows the sort.
@@ -3352,18 +3654,45 @@ function Open-CardTarget {
     if ($page -eq 'Playbooks' -and -not @($script:PlaybookRows).Count) { Start-PlaybookLoad }
 }
 
+# The colours of a card's icon tile and of the bar on its left edge, by tone.
+function Get-CardColors {
+    param([string]$Tone)
+    switch ($Tone) {
+        'bad' { @{ IconFg = 'BadFg'; IconBg = 'BadBg'; Edge = 'BadFg' } }
+        'warn' { @{ IconFg = 'WarnFg'; IconBg = 'WarnBg'; Edge = 'WarnLine' } }
+        'ok' { @{ IconFg = 'OkFg'; IconBg = 'OkBg'; Edge = '' } }
+        'accent' { @{ IconFg = 'Accent'; IconBg = 'AccentSoft'; Edge = '' } }
+        'off' { @{ IconFg = 'Muted'; IconBg = 'GrayBg'; Edge = '' } }
+        default { @{ IconFg = 'GrayFg'; IconBg = 'GrayBg'; Edge = '' } }
+    }
+}
+
 function Show-HomeCards {
     $panel = $script:Ui.Cards
     $panel.Children.Clear()
     foreach ($c in Get-HomeCards -Data $script:Data -Errors $script:DataErrors) {
-        $border = New-Object Windows.Controls.Border -Property @{ Background = 'White'; BorderBrush = '#E5E7EB'; BorderThickness = 1; CornerRadius = 8; Padding = 14; Margin = '0,0,12,12'; Width = 250; Cursor = 'Hand'; Tag = $c.Target }
-        $stack = New-Object Windows.Controls.StackPanel
-        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Title; Foreground = '#6B7280'; FontWeight = 'SemiBold' })) | Out-Null
-        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Value; FontSize = 26; FontWeight = 'SemiBold'; Foreground = '#1F2937'; Margin = '0,4,0,2' })) | Out-Null
-        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Note; Foreground = '#6B7280'; TextWrapping = 'Wrap' })) | Out-Null
-        $border.Child = $stack
+        $colors = Get-CardColors $c.Tone
+        $edge = if ($colors.Edge) { Get-ThemeColor $colors.Edge } else { '' }
+        $border = New-Object Windows.Controls.Border -Property @{ Background = (Get-ThemeColor 'Surface'); BorderBrush = (Get-ThemeColor 'Line'); BorderThickness = 1; CornerRadius = 8; Margin = '0,0,12,12'; Width = 252; Cursor = 'Hand'; Tag = $c.Target; ToolTip = $c.Note }
+        $body = New-Object Windows.Controls.DockPanel
+        $bar = New-Object Windows.Controls.Border -Property @{ Width = 4; CornerRadius = '7,0,0,7'; Background = $(if ($colors.Edge) { $edge } else { 'Transparent' }) }
+        [Windows.Controls.DockPanel]::SetDock($bar, 'Left')
+        [void]$body.Children.Add($bar)
+        $stack = New-Object Windows.Controls.StackPanel -Property @{ Margin = '12,14,16,14' }
+        $head = New-Object Windows.Controls.StackPanel -Property @{ Orientation = 'Horizontal' }
+        $tile = New-Object Windows.Controls.Border -Property @{ Width = 28; Height = 28; CornerRadius = 6; Background = (Get-ThemeColor $colors.IconBg); Margin = '0,0,10,0' }
+        $tile.Child = New-Object Windows.Controls.TextBlock -Property @{ Text = "$($c.Icon)"; FontFamily = $script:Ui.Window.FindResource('Icons'); FontSize = 14; Foreground = (Get-ThemeColor $colors.IconFg); HorizontalAlignment = 'Center'; VerticalAlignment = 'Center' }
+        [void]$head.Children.Add($tile)
+        [void]$head.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Title; Foreground = (Get-ThemeColor 'Muted'); FontWeight = 'SemiBold'; VerticalAlignment = 'Center' }))
+        [void]$stack.Children.Add($head)
+        [void]$stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Value; FontSize = 26; FontWeight = 'SemiBold'; Foreground = (Get-ThemeColor 'Ink'); Margin = '0,8,0,2' }))
+        [void]$stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Note; Foreground = (Get-ThemeColor 'Muted'); TextWrapping = 'Wrap'; MaxHeight = 54; TextTrimming = 'CharacterEllipsis' }))
+        [void]$body.Children.Add($stack)
+        $border.Child = $body
+        $border.Add_MouseEnter({ param($s) $s.Background = Get-ThemeColor 'Hover' })
+        $border.Add_MouseLeave({ param($s) $s.Background = Get-ThemeColor 'Surface' })
         $border.Add_MouseLeftButtonUp({ param($s) Invoke-ConsoleAction "Open $($s.Tag)" { Open-CardTarget $s.Tag } })
-        $panel.Children.Add($border) | Out-Null
+        [void]$panel.Children.Add($border)
     }
 }
 
@@ -3535,9 +3864,55 @@ function Show-AgentList {
     $script:Ui.AgentCount.Text = '{0:N0} agents' -f $rows.Count
 }
 
+# The facts of the selected agent in the side panel, in groups; each fact is a label and a value, and risk shows as a coloured label.
+function Get-AgentFacts {
+    param([object]$Row)
+    $risk = "$($Row.RiskIndicators)"
+    @(
+        [pscustomobject]@{ Group = 'Identity'; Label = 'Entra agent ID'; Value = "$($Row.EntraAgentId)"; Tone = '' }
+        [pscustomobject]@{ Group = 'Identity'; Label = 'Agent user'; Value = "$($Row.AgentUser)"; Tone = '' }
+        [pscustomobject]@{ Group = 'Identity'; Label = 'Platform'; Value = "$($Row.Platform)"; Tone = '' }
+        [pscustomobject]@{ Group = 'Identity'; Label = 'Lifecycle'; Value = "$($Row.Lifecycle)"; Tone = 'label' }
+        [pscustomobject]@{ Group = 'Risk'; Label = 'Active risk indicators'; Value = $(if ($risk) { $risk } else { 'None' }); Tone = $(if ($risk) { 'bad' } else { 'ok' }) }
+        [pscustomobject]@{ Group = 'Risk'; Label = 'Coverage'; Value = "$($Row.Coverage)"; Tone = '' }
+        [pscustomobject]@{ Group = 'Activity, last 30 days'; Label = 'Events'; Value = Format-Count $Row.Events; Tone = '' }
+        [pscustomobject]@{ Group = 'Activity, last 30 days'; Label = 'Agent tool calls'; Value = Format-Count $Row.AgentToolCalls; Tone = '' }
+        [pscustomobject]@{ Group = 'Activity, last 30 days'; Label = 'Defender data tool calls'; Value = Format-Count $Row.DataToolCalls; Tone = '' }
+        [pscustomobject]@{ Group = 'Activity, last 30 days'; Label = 'Last activity'; Value = "$($Row.LastActivity)"; Tone = '' }
+    ) | Where-Object { $_.Value -ne '' }
+}
+
+# A coloured label, as in the grids: the tone from the text, or the one given.
+function New-ToneLabel {
+    param([string]$Text, [string]$Tone)
+    if (-not $Tone -or $Tone -eq 'label') { $Tone = [PerceptionAudit.ToneConverter]::Tone($Text) }
+    $box = New-Object Windows.Controls.Border -Property @{ CornerRadius = 9; Padding = '8,1'; HorizontalAlignment = 'Right'; Background = [PerceptionAudit.ToneConverter]::Get($Tone, $true) }
+    $box.Child = New-Object Windows.Controls.TextBlock -Property @{ Text = $Text; FontSize = 12; FontWeight = 'SemiBold'; Foreground = [PerceptionAudit.ToneConverter]::Get($Tone, $false); TextWrapping = 'Wrap' }
+    $box
+}
+
 function Show-AgentDetail {
     $row = $script:Ui.AgentGrid.SelectedItem
-    if (-not $row) { $script:Ui.AgentDetail.ItemsSource = $null; return }
+    $facts = $script:Ui.AgentFacts
+    $facts.Children.Clear()
+    foreach ($b in 'AgentSessions', 'AgentActivity', 'AgentRisks') { $script:Ui[$b].IsEnabled = [bool]$row }
+    if (-not $row) { $script:Ui.AgentDetail.ItemsSource = $null; $script:Ui.AgentPanelTitle.Text = 'Select an agent'; return }
+    $script:Ui.AgentPanelTitle.Text = "$($row.Agent)"
+    $script:Ui.AgentPanelTitle.ToolTip = "$($row.Agent)"
+    $group = ''
+    foreach ($f in Get-AgentFacts $row) {
+        if ($f.Group -ne $group) {
+            $group = $f.Group
+            [void]$facts.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $group.ToUpperInvariant(); FontSize = 11; FontWeight = 'SemiBold'; Foreground = (Get-ThemeColor 'Muted'); Margin = '0,12,0,4' }))
+        }
+        $line = New-Object Windows.Controls.DockPanel -Property @{ Margin = '0,3' }
+        $label = New-Object Windows.Controls.TextBlock -Property @{ Text = $f.Label; Foreground = (Get-ThemeColor 'Muted'); Width = 150; VerticalAlignment = 'Center' }
+        [Windows.Controls.DockPanel]::SetDock($label, 'Left')
+        [void]$line.Children.Add($label)
+        $value = if ($f.Tone) { New-ToneLabel -Text $f.Value -Tone $f.Tone } else { New-Object Windows.Controls.TextBlock -Property @{ Text = $f.Value; Foreground = (Get-ThemeColor 'Ink'); TextAlignment = 'Right'; TextTrimming = 'CharacterEllipsis'; ToolTip = $f.Value } }
+        [void]$line.Children.Add($value)
+        [void]$facts.Children.Add($line)
+    }
     $raw = @($script:Data['inventory'] | Where-Object { $_.AgentName -eq $row.Agent -and "$($_.EntraAgentID)" -eq "$($row.EntraAgentId)" }) | Select-Object -First 1
     if (-not $raw) { $raw = $row }
     $fields = @($raw.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = ConvertTo-ListText $_.Value } })
@@ -4104,6 +4479,22 @@ function Show-RunNotice {
     $script:Tray.ShowBalloonTip(10000, $n.Title, $n.Text, $icon)
 }
 
+# The labels under a session's title: its status, how it started, its playbook, length, agents and failed tool calls.
+function Get-SessionLabels {
+    param([object]$Row)
+    $out = [Collections.Generic.List[object]]::new()
+    $add = { param($Text, $Tone, $Tip) if ("$Text") { $out.Add([pscustomobject]@{ Text = "$Text"; Tone = $Tone; Tip = $Tip }) } }
+    if ("$($Row.Status)") { & $add $Row.Status 'label' 'Status from the Perception MCP server' }
+    if ("$($Row.StartedBy)") { & $add 'Started by a person' 'accent' "Started by $($Row.StartedBy)" } else { & $add 'Automated or started by an agent' 'neutral' 'No person started this session' }
+    if ("$($Row.Playbook)") { & $add "Playbook: $($Row.Playbook)" 'neutral' 'The playbook this session ran' }
+    if ("$($Row.Minutes)") { & $add ('{0} min' -f $Row.Minutes) 'neutral' 'Length of the session' }
+    $agents = @("$($Row.Agents)" -split ',\s*' | Where-Object { $_ })
+    if ($agents.Count) { & $add $(if ($agents.Count -eq 1) { $agents[0] } else { '{0} agents' -f $agents.Count }) 'neutral' ($agents -join ', ') }
+    $failed = ConvertTo-Number $Row.FailedTools
+    if ($failed) { & $add ('{0} failed tool calls' -f $failed) 'bad' 'Tool calls that failed in this session' }
+    $out
+}
+
 function Show-SessionWindow {
     param([object]$Row, [switch]$Outputs)
     if (-not $Row) { Set-ConsoleStatus 'Select a session first.'; return }
@@ -4116,6 +4507,7 @@ function Show-SessionWindow {
     $win.Owner = $script:Ui.Window
     $win.Title = "Session $($Row.SessionId)"
     $d.Heading.Text = "Session $($Row.SessionId)"
+    foreach ($l in Get-SessionLabels $Row) { $box = New-ToneLabel -Text $l.Text -Tone $l.Tone; $box.Margin = '0,0,6,4'; $box.HorizontalAlignment = 'Left'; $box.ToolTip = $l.Tip; [void]$d.HeaderLabels.Children.Add($box) }
     $d.SubHeading.Text = "Started $($Row.Started) UTC$(if ("$($Row.Minutes)") { ", $($Row.Minutes) minutes" }). $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' })$(if ("$($Row.Agents)") { " Agents: $($Row.Agents)." } elseif ("$($Row.Playbook)") { " Playbook: $($Row.Playbook)." })"
     $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
@@ -4302,6 +4694,20 @@ function Show-AddTenantWindow {
     if ($win.ShowDialog()) { "$($x.TenantInput.Text)".Trim() } else { '' }
 }
 
+# Dark or light: the choice is saved, and the console opens again in it, as when switching tenant.
+function Switch-ConsoleTheme {
+    $next = if ($script:Theme -eq 'Dark') { 'Light' } else { 'Dark' }
+    $running = @($script:Work | Where-Object { $_.Job.State -eq 'Running' })
+    $text = "Open the console in $($next.ToLowerInvariant()) mode?`n`nThis window closes and the console opens again with the saved results."
+    if ($running) { $text += "`n`nThe work in progress here is stopped: $(@($running | ForEach-Object Label) -join ', ')." }
+    if ([Windows.MessageBox]::Show($text, 'Theme', 'YesNo', 'Question', 'No') -ne 'Yes') { return }
+    Set-ConsoleSetting -Name 'Theme' -Value $next
+    $command = Get-SwitchCommand -Tenant "$($script:ContextInfo.TenantId)" -AllowRun:$AllowRun -DeviceCode:$DeviceCode -NoSavedResults:$NoSavedResults
+    Write-ConsoleLog "Theme: switching to $next"
+    Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList
+    $script:Ui.Window.Close()
+}
+
 function Select-ConsoleTenant {
     param([object]$Item)
     if (-not $Item -or $Item.TenantId -eq "$($script:ContextInfo.TenantId)".ToLowerInvariant()) { return }
@@ -4324,6 +4730,8 @@ function Show-Console {
     if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'The console needs a single-threaded apartment: start it with Start-Console.cmd, or pwsh -STA -File .\Perception-Operation-Console.ps1 -Gui.' }
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
     Initialize-ToneConverter
+    $script:Theme = Resolve-ConsoleTheme
+    Set-ToneColors
     if ($NoSavedResults) { Clear-ConsoleResult }
     $script:ContextInfo = [pscustomobject]@{ Account = [string]$Context.Account; TenantId = [string]$Context.TenantId }
     $script:GrantedScopes = @($Context.Scopes)
@@ -4361,12 +4769,19 @@ function Show-Console {
     $script:Ui.ActivityGrid.Add_MouseDoubleClick({ if (Test-ToolCallView) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
     $script:Ui.ActivityView.Add_SelectionChanged({ $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' } })
     $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
+    Set-RowActions -Grid $script:Ui.SessionGrid -Actions @(@('Details...', $script:Ui.OpenSession), @('Open in Defender', $script:Ui.OpenDefender))
+    Set-RowActions -Grid $script:Ui.AgentGrid -Actions @(@('Its sessions', $script:Ui.AgentSessions), @('Its activity', $script:Ui.AgentActivity), @('Its risks', $script:Ui.AgentRisks))
+    Set-RowActions -Grid $script:Ui.PlaybookGrid -Actions @(@('Its sessions', $script:Ui.PlaybookSessions), @('Open in Defender', $script:Ui.PlaybookOpen), @('Run playbook...', $script:Ui.PlaybookRun))
+    Set-RowActions -Grid $script:Ui.ActivityGrid -Actions @('Calls...', $script:Ui.ActivityCalls)
     $script:Ui.AgentSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search agents' { Show-AgentList } })
     $script:Ui.AgentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select agent' { Show-AgentDetail } })
     $script:Ui.AgentActivity.Add_Click({ Invoke-ConsoleAction 'Agent activity' { Open-AgentActivity } })
     $script:Ui.AgentSessions.Add_Click({ Invoke-ConsoleAction 'Agent sessions' { Open-AgentSessions } })
     $script:Ui.AgentRisks.Add_Click({ Invoke-ConsoleAction 'Agent risks' { Open-AgentRisks } })
     $script:Ui.AgentExport.Add_Click({ Invoke-ConsoleAction 'Export agents' { Save-GridRows -Rows (Get-GridRows $script:Ui.AgentGrid) -Name 'perception-agents.csv' } })
+    $script:Ui.ThemeButton.Content = if ($script:Theme -eq 'Dark') { [string][char]0xE706 } else { [string][char]0xE708 }
+    $script:Ui.ThemeButton.ToolTip = if ($script:Theme -eq 'Dark') { 'Light mode' } else { 'Dark mode' }
+    $script:Ui.ThemeButton.Add_Click({ Invoke-ConsoleAction 'Theme' { Switch-ConsoleTheme } })
     $script:Ui.Refresh.Add_Click({ Invoke-ConsoleAction 'Refresh' { Start-ConsoleRefresh; Start-CoverageCheck } })
     $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
     $script:Ui.PackPeriod.Add_Click({ Invoke-ConsoleAction 'Save evidence pack' { Start-PackWork -Mode 'Collect' } })

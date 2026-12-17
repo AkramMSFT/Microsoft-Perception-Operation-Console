@@ -7,6 +7,15 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 ### New features
 
 - **Saved results.** The console opens with the last results of Home, Sessions and Agents for the tenant and period, instead of empty pages, and refreshes them in the background. The top bar shows when the saved results are from until the new ones arrive. They are kept on this computer, encrypted for your Windows account; `-NoSavedResults` turns this off and deletes them.
+- **Dark mode.** The console follows the Windows light or dark app setting, and the button beside Refresh switches it; the console opens again in the chosen theme with the saved results.
+- **Right-click a row** for the page's actions on it, and to copy a value or the whole row.
+
+### Changes
+
+- Home cards have an icon and a colour that says what to look at: red when an agent has an active risk indicator, amber when calls failed, agents changed something or clients reach Perception from outside the portals, green when a check came back clean.
+- The Agents page shows the selected agent in a panel beside the list: its identity, risk and activity, its actions, then every field.
+- The session window shows the session's status, how it started, its playbook, length, agents and failed tool calls as labels under its title.
+- Every page's toolbar has the same layout: search with a hint, filters, then actions, Export as an icon, and the main action last.
 
 ### Bug fixes
 
