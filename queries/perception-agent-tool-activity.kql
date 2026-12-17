@@ -12,6 +12,7 @@ let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn
 | project AccountObjectId, AgentName;
 CloudAppEvents
 | where Timestamp > ago(window) and ActionType in ("SentinelAIToolRunStarted", "SentinelAIToolRunCompleted")
+| where RawEventData has "SecurityCopilotAgentUser"
 | where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
 | join kind=inner agentUsers on AccountObjectId
 | extend d = RawEventData

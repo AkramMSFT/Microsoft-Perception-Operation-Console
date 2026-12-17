@@ -671,6 +671,63 @@ Describe 'Saved sign-in' {
     }
 }
 
+Describe 'Graph error text' {
+    It 'keeps the service reason when the error body is indented JSON' {
+        $detail = "`n{`n  `"error`": {`n    `"code`": `"BadRequest`",`n    `"message`": `"Operator source expression should be table or column.`"`n  }`n}" -replace '\r?\n', ' '
+        $text = Format-GraphError -Summary 'Response status code does not indicate success: 400 (Bad Request).' -Detail $detail
+        $text | Should -BeLike '*| BadRequest: Operator source expression should be table or column.'
+        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message $text | Should -BeLike '*is not available; send it to the workspace*'
+    }
+}
+
+Describe 'Saved results' {
+    BeforeAll { $script:KeepRoot = $script:DataRoot; $script:DataRoot = Join-Path $TestDrive 'data' }
+    AfterAll { $script:DataRoot = $script:KeepRoot }
+
+    It 'saves rows encrypted per tenant, period and query, and reads them back' -Skip:(-not $IsWindows) {
+        $rows = @([pscustomobject]@{ SessionId = 's1'; Started = [datetime]'2026-01-02T03:04:05Z'; Calls = 3 }, [pscustomobject]@{ SessionId = 's2'; Started = [datetime]'2026-01-03T00:00:00Z'; Calls = 0 })
+        Save-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions' -Rows $rows
+        $path = Get-SavedResultPath -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions'
+        $path | Should -BeLike (Join-Path $script:DataRoot 'saved*7d-sessions.dat')
+        [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($path)) | Should -Not -Match 's1'
+        $saved = Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'sessions'
+        @($saved.Rows).Count | Should -Be 2
+        $saved.Rows[0].SessionId | Should -Be 's1'
+        $saved.Rows[0].Started | Should -BeOfType [datetime]
+        $saved.SavedUtc | Should -BeGreaterThan (Get-Date).ToUniversalTime().AddMinutes(-5)
+        Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 30 -Name 'sessions' | Should -BeNullOrEmpty
+        Read-ConsoleResult -Tenant 'fabrikam.onmicrosoft.com' -Days 7 -Name 'sessions' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps an empty result, and ignores a damaged file' -Skip:(-not $IsWindows) {
+        Save-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 1 -Name 'mcpClients' -Rows @()
+        $saved = Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 1 -Name 'mcpClients'
+        $saved | Should -Not -BeNullOrEmpty
+        @($saved.Rows).Count | Should -Be 0
+        [IO.File]::WriteAllText((Get-SavedResultPath -Tenant 'contoso.onmicrosoft.com' -Days 1 -Name 'inventory'), 'not encrypted')
+        Read-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 1 -Name 'inventory' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps the tenant out of the folder name characters it cannot hold' {
+        Split-Path -Leaf (Split-Path -Parent (Get-SavedResultPath -Tenant 'A/B:C' -Days 7 -Name 'x')) | Should -Be 'a_b_c'
+    }
+
+    It 'deletes every saved result' -Skip:(-not $IsWindows) {
+        Save-ConsoleResult -Tenant 'contoso.onmicrosoft.com' -Days 7 -Name 'inventory' -Rows @([pscustomobject]@{ A = 1 })
+        Clear-ConsoleResult
+        Test-Path (Join-Path $script:DataRoot 'saved') | Should -BeFalse
+    }
+
+    It 'says when results are saved, refreshing, or updated' {
+        $now = Get-Date '2026-03-04 10:30'
+        Get-FreshnessText -Saved @{} -Pending 0 -Now $now | Should -Be 'Updated 10:30'
+        $today = (Get-Date).Date.AddHours(9).AddMinutes(5).ToUniversalTime()
+        Get-FreshnessText -Saved @{ sessions = $today } -Pending 2 | Should -Be 'Saved results from 09:05, refreshing...'
+        Get-FreshnessText -Saved @{ sessions = $today } -Pending 0 | Should -Be 'Some results are from 09:05'
+        Format-SavedTime ([datetime]'2026-01-02T03:04:05Z') | Should -Match '^2 Jan \d\d:\d\d$'
+    }
+}
+
 Describe 'Grid columns' {
     It 'turns property names into readable headers' {
         Get-ColumnHeader 'AgentToolCalls' | Should -BeExactly 'Agent tool calls'
@@ -910,9 +967,9 @@ Describe 'Tenants' {
         $null = New-Item -ItemType Directory -Force -Path $folder
         $script = Join-Path $folder 'Perception-Operation-Console.ps1'
         Set-Content -LiteralPath (Join-Path $folder 'Start-Console.cmd') -Value '@echo off'
-        $c = Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -AllowRun -DeviceCode -ScriptPath $script
+        $c = Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -AllowRun -DeviceCode -NoSavedResults -ScriptPath $script
         $c.FilePath | Should -Be (Join-Path $folder 'Start-Console.cmd')
-        $c.ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com -AllowRun -DeviceCode'
+        $c.ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com -AllowRun -DeviceCode -NoSavedResults'
         (Get-SwitchCommand -Tenant 'fabrikam.onmicrosoft.com' -ScriptPath $script).ArgumentList | Should -Be '-TenantId fabrikam.onmicrosoft.com'
     }
     It 'falls back to PowerShell with -Gui where there is no Start-Console.cmd, and refuses a bad tenant' {

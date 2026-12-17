@@ -2,6 +2,19 @@
 
 What changed in the Microsoft Perception Operation Console, newest first. The tool has no version numbers: `main` is always the latest, and each entry is dated.
 
+## 2026-12-17
+
+### New features
+
+- **Saved results.** The console opens with the last results of Home, Sessions and Agents for the tenant and period, instead of empty pages, and refreshes them in the background. The top bar shows when the saved results are from until the new ones arrive. They are kept on this computer, encrypted for your Windows account; `-NoSavedResults` turns this off and deletes them.
+
+### Bug fixes
+
+- On Home, the agent policy changes source now says the Entra and Intune audit tables are not connected, where it showed a query error.
+- The agent queries skip records that cannot belong to an agent user before reading their details, so they do less work.
+- Results of a query started before the period changed no longer replace the results for the new period.
+- Errors from queries the console runs in the background now give the reason the service returned, where they showed only the status code.
+
 ## 2026-12-16
 
 ### New features

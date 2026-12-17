@@ -42,6 +42,10 @@
   Open the desktop console (Windows): Home, Sessions with each session's timeline, tools and evidence pack, and Coverage.
   Start-Console.cmd opens it from the extracted folder.
 
+.PARAMETER NoSavedResults
+  With -Gui: do not keep the last results on this PC, and delete the ones kept. By default the console saves each query's last
+  results per tenant and period, encrypted for your Windows account, and shows them as soon as it opens while it reads them again.
+
 .PARAMETER TenantId
   Optional. The tenant to sign in to (GUID or domain). PERCEPTION_AUDIT_TENANT_ID sets it for every run.
 
@@ -128,6 +132,9 @@ param(
 
     [Parameter(ParameterSetName = 'Gui')]
     [switch]$AllowRun,
+
+    [Parameter(ParameterSetName = 'Gui')]
+    [switch]$NoSavedResults,
 
     [string]$TenantId,
     [string]$ClientId,
@@ -456,10 +463,10 @@ function Format-GraphError {
     param([string]$Summary, [string]$Detail)
     $request = if ($Detail -match '^\s*(GET|POST|PATCH|PUT|DELETE)\s+https://graph\.microsoft\.com(\S+)') { "$($Matches[1]) $($Matches[2])" } else { '' }
     $service = ''
-    $brace = $Detail.IndexOf('{"error"')
-    if ($brace -ge 0) {
+    $found = [regex]::Match($Detail, '\{\s*"error"')
+    if ($found.Success) {
         try {
-            $e = ($Detail.Substring($brace) | ConvertFrom-Json).error
+            $e = ($Detail.Substring($found.Index) | ConvertFrom-Json).error
             if ($e) { $service = (@($e.code, $e.message | Where-Object { $_ }) -join ': ') }
         } catch { Write-Verbose $_.Exception.Message }
     }
@@ -562,7 +569,7 @@ function ConvertTo-FlatRow {
 
 function Get-HuntingFailureText {
     param([string]$Name, [string]$Message)
-    if ($script:WorkspaceQueries.ContainsKey($Name) -and $Message -match 'AuditLogs|IntuneAuditLogs|MicrosoftGraphActivityLogs|Failed to resolve table') {
+    if ($script:WorkspaceQueries.ContainsKey($Name) -and $Message -match 'AuditLogs|IntuneAuditLogs|MicrosoftGraphActivityLogs|Failed to resolve table|source expression should be table or column') {
         return "$($script:WorkspaceQueries[$Name]) is not available; send it to the workspace connected to Defender to collect this source."
     }
     $Message
@@ -1280,6 +1287,46 @@ function Register-SignInCache {
 
 function Clear-SignInCache {
     $folder = Get-SignInCachePath
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The console keeps the last results of each query, per tenant and period, in files that Windows encrypts for the signed-in
+# Windows user. They are shown as soon as the console opens while the queries run again. -NoSavedResults turns this off and
+# deletes them.
+function Get-SavedResultPath {
+    param([string]$Tenant, [int]$Days, [string]$Name)
+    $safe = ("$Tenant".ToLowerInvariant() -replace '[^a-z0-9.-]', '_')
+    Join-Path (Join-Path (Join-Path $script:DataRoot 'saved') $safe) ("{0}d-{1}.dat" -f $Days, ($Name -replace '[^A-Za-z0-9-]', '_'))
+}
+
+function Save-ConsoleResult {
+    param([string]$Tenant, [int]$Days, [string]$Name, [object[]]$Rows)
+    if (-not $IsWindows -or -not $Tenant) { return }
+    Add-Type -AssemblyName System.Security
+    $path = Get-SavedResultPath -Tenant $Tenant -Days $Days -Name $Name
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path)
+    $xml = [Management.Automation.PSSerializer]::Serialize([pscustomobject]@{ SavedUtc = [datetime]::UtcNow; Rows = @($Rows) }, 6)
+    $bytes = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($xml), $null, 'CurrentUser')
+    [IO.File]::WriteAllBytes("$path.tmp", $bytes)
+    Move-Item -LiteralPath "$path.tmp" -Destination $path -Force
+}
+
+# The saved result, or nothing when there is none or it cannot be read (another Windows user, or a damaged file).
+function Read-ConsoleResult {
+    param([string]$Tenant, [int]$Days, [string]$Name)
+    if (-not $IsWindows -or -not $Tenant) { return }
+    $path = Get-SavedResultPath -Tenant $Tenant -Days $Days -Name $Name
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        Add-Type -AssemblyName System.Security
+        $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $null, 'CurrentUser')
+        $saved = [Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::UTF8.GetString($bytes))
+        [pscustomobject]@{ SavedUtc = [datetime]$saved.SavedUtc; Rows = @($saved.Rows) }
+    } catch { Write-Verbose "Saved result $Name not read: $($_.Exception.Message)" }
+}
+
+function Clear-ConsoleResult {
+    $folder = Join-Path $script:DataRoot 'saved'
     if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -3526,6 +3573,25 @@ function Open-AgentSessions {
     Select-ConsolePage 'Sessions'
 }
 
+# When a saved result was taken, in local time, with the date when it is not today.
+function Format-SavedTime {
+    param([datetime]$Utc)
+    $local = $Utc.ToLocalTime()
+    if ($local.Date -eq (Get-Date).Date) { '{0:HH:mm}' -f $local } else { '{0:d MMM HH:mm}' -f $local }
+}
+
+# The top bar says how fresh the results are: saved results while the queries run again, then the time of the last update.
+function Get-FreshnessText {
+    param([hashtable]$Saved, [int]$Pending, [datetime]$Now = (Get-Date))
+    if (-not $Saved -or -not $Saved.Count) { return 'Updated {0:HH:mm}' -f $Now }
+    $oldest = Format-SavedTime ($Saved.Values | Sort-Object | Select-Object -First 1)
+    if ($Pending) { "Saved results from $oldest, refreshing..." } else { "Some results are from $oldest" }
+}
+
+function Update-FreshnessText {
+    $script:Ui.UpdatedText.Text = Get-FreshnessText -Saved $script:SavedShown -Pending $script:RefreshPending.Count
+}
+
 # Read the period's data again: each query runs on its own, and the cards and grids fill in as each one returns.
 function Start-ConsoleRefresh {
     $days = Get-PeriodDays
@@ -3539,22 +3605,47 @@ function Start-ConsoleRefresh {
     # Playbook counts follow the period: read them again when they were loaded and the MCP sign-in is still valid.
     if (@($script:PlaybookRows).Count -and $script:PlaybookDays -ne $days -and $script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpSessionRows = @(); Start-PlaybookLoad }
     foreach ($page in 'Activity', 'Changes') { if ($script:Ui["Page$page"].Visibility -eq 'Visible') { Show-QueryView $page } }
+    $script:RefreshId = [guid]::NewGuid().ToString()
+    $script:SavedShown = @{}
+    $script:RefreshPending = [Collections.Generic.HashSet[string]]::new()
     $onData = {
-        param($out, $err, $ctx)
-        if ($err) { $script:DataErrors[$ctx] = $err } else { $script:Data[$ctx] = @($out) }
-        $script:Ui.UpdatedText.Text = 'Updated {0:HH:mm}' -f (Get-Date)
-        if ($ctx -eq 'sessions' -and -not $err) {
+        param($out, $err, $ctx, $savedUtc)
+        $name = $ctx.Name
+        if ($err -and $name -eq 'policyChanges') { $err = Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message $err }
+        if (-not $savedUtc -and -not $err -and -not $NoSavedResults) {
+            try { Save-ConsoleResult -Tenant $script:ContextInfo.TenantId -Days $ctx.Days -Name $name -Rows @($out) } catch { Write-ConsoleLog "Results of $name not saved: $($_.Exception.Message)" }
+        }
+        # A result from an earlier refresh, for another period, is saved but not shown.
+        if ($ctx.RefreshId -ne $script:RefreshId) { return }
+        if (-not $savedUtc) { [void]$script:RefreshPending.Remove($name) }
+        if ($savedUtc) { $script:SavedShown[$name] = $savedUtc }
+        elseif ($err -and $script:SavedShown.ContainsKey($name)) {
+            $label = @{ sessions = 'Sessions'; consumption = 'Usage'; inventory = 'Agents'; mcpClients = 'MCP clients'; policyChanges = 'Agent policy changes' }[$name]
+            Set-ConsoleStatus ("{0} could not be read again, so the saved results from {1} stay: {2}" -f $label, (Format-SavedTime $script:SavedShown[$name]), $err)
+            Update-FreshnessText; return
+        } else { $script:SavedShown.Remove($name) }
+        if ($err) { $script:DataErrors[$name] = $err } else { $script:Data[$name] = @($out); $script:DataErrors.Remove($name) }
+        Update-FreshnessText
+        if ($name -eq 'sessions' -and -not $err) {
             $script:SessionRows = @(ConvertTo-SessionListRow @($out))
             if (@($script:McpSessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
             Show-SessionList
         }
-        if ($ctx -eq 'inventory' -and -not $err) { $script:AgentRows = @(ConvertTo-AgentListRow @($out)); Show-AgentList; Update-AgentFilters }
-        if ($ctx -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
+        if ($name -eq 'inventory' -and -not $err) { $script:AgentRows = @(ConvertTo-AgentListRow @($out)); Show-AgentList; Update-AgentFilters }
+        if ($name -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
         Show-HomeCards
     }
     $queries = [ordered]@{ sessions = 'perception-sessions'; consumption = 'perception-consumption'; inventory = 'perception-agent-inventory'; mcpClients = 'perception-mcp-clients'; policyChanges = 'perception-agent-policy-changes' }
+    foreach ($k in $queries.Keys) { [void]$script:RefreshPending.Add($k) }
+    if (-not $NoSavedResults) {
+        foreach ($k in $queries.Keys) {
+            $saved = Read-ConsoleResult -Tenant $script:ContextInfo.TenantId -Days $days -Name $k
+            if ($saved) { & $onData $saved.Rows '' ([pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }) $saved.SavedUtc }
+        }
+    }
     foreach ($k in $queries.Keys) {
-        Start-ConsoleWork -Label $k -Command 'Invoke-NamedQuery' -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $k
+        $context = [pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }
+        Start-ConsoleWork -Label $k -Command 'Invoke-NamedQuery' -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $context
     }
     Set-ConsoleStatus ("Reading the last {0} days. Times are UTC." -f $days)
 }
@@ -4160,11 +4251,12 @@ function Test-TenantInput {
 
 # The command that opens the console again for another tenant: Start-Console.cmd where it is, so a failed sign-in stays on screen.
 function Get-SwitchCommand {
-    param([string]$Tenant, [switch]$AllowRun, [switch]$DeviceCode, [string]$ScriptPath = $script:ScriptPath)
+    param([string]$Tenant, [switch]$AllowRun, [switch]$DeviceCode, [switch]$NoSavedResults, [string]$ScriptPath = $script:ScriptPath)
     if (Test-TenantInput $Tenant) { throw "Not a tenant: $Tenant" }
     $flags = @('-TenantId', $Tenant.Trim())
     if ($AllowRun) { $flags += '-AllowRun' }
     if ($DeviceCode) { $flags += '-DeviceCode' }
+    if ($NoSavedResults) { $flags += '-NoSavedResults' }
     $launcher = Join-Path (Split-Path -Parent $ScriptPath) 'Start-Console.cmd'
     if (Test-Path -LiteralPath $launcher) { return [pscustomobject]@{ FilePath = $launcher; ArgumentList = ($flags -join ' ') } }
     [pscustomobject]@{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = ((@('-NoProfile', '-STA', '-File', "`"$ScriptPath`"", '-Gui') + $flags) -join ' ') }
@@ -4220,7 +4312,7 @@ function Select-ConsoleTenant {
     $text = "Open the console for ${name}?`n`nThis window closes and the console opens again for that tenant. Sign in there if asked; a tenant signed in to before opens without asking."
     if ($running) { $text += "`n`nThe work in progress here is stopped: $(@($running | ForEach-Object Label) -join ', ')." }
     if ([Windows.MessageBox]::Show($text, 'Switch tenant', 'YesNo', 'Question', 'No') -ne 'Yes') { Update-TenantPicker; return }
-    $command = Get-SwitchCommand -Tenant $target -AllowRun:$AllowRun -DeviceCode:$DeviceCode
+    $command = Get-SwitchCommand -Tenant $target -AllowRun:$AllowRun -DeviceCode:$DeviceCode -NoSavedResults:$NoSavedResults
     Write-ConsoleLog "Tenant: switching to $target"
     Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList
     $script:Ui.Window.Close()
@@ -4232,6 +4324,7 @@ function Show-Console {
     if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'The console needs a single-threaded apartment: start it with Start-Console.cmd, or pwsh -STA -File .\Perception-Operation-Console.ps1 -Gui.' }
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
     Initialize-ToneConverter
+    if ($NoSavedResults) { Clear-ConsoleResult }
     $script:ContextInfo = [pscustomobject]@{ Account = [string]$Context.Account; TenantId = [string]$Context.TenantId }
     $script:GrantedScopes = @($Context.Scopes)
     $script:Data = @{}; $script:DataErrors = @{}; $script:SessionRows = @()

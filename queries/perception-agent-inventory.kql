@@ -23,12 +23,14 @@ let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn
          NewStyleUser = AccountDisplayName !endswith "(Security Copilot)"
 | project AgentName, AgentUserId = AccountObjectId, AgentUserUpn = AccountUpn, AgentUserEnabled = IsAccountEnabled, AgentUserCreated = CreatedDateTime, AgentUserGroups = GroupMembership, NewStyleUser;
 let activity = CloudAppEvents
-| where Timestamp > ago(window) and tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
+| where Timestamp > ago(window) and RawEventData has "SecurityCopilotAgentUser"
+| where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
 | summarize Events = count(), ToolCalls = countif(ActionType == "SentinelAIToolRunCompleted"), ModelCalls = countif(ActionType == "CopilotInteraction"),
             OtherActions = countif(ActionType !in ("SentinelAIToolRunStarted", "SentinelAIToolRunCompleted", "CopilotInteraction")), FirstActivity = min(Timestamp), LastActivity = max(Timestamp)
     by AgentUserId = AccountObjectId;
 let agentTools = CloudAppEvents
 | where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| where RawEventData has "PerceptionPlatform" or RawEventData has "Global.Microsoft.Defender"
 | where tostring(RawEventData.ChannelName) == "PerceptionPlatform" or tostring(RawEventData.AgentName) startswith "Global.Microsoft.Defender."
 | summarize AgentToolCalls = count(), FirstAgentToolCall = min(Timestamp), LastAgentToolCall = max(Timestamp) by EntraAgentID = tostring(RawEventData.AgentId);
 let matched = registry

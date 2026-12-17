@@ -53,7 +53,7 @@ The console works in one tenant at a time, named in the title bar and in **Tenan
 
 Session inputs that hold sign-in details or request headers (the Web App Pen Test Agent's `authentication` and `customHeader`), and any input value that reads like a credential, are shown and saved as `[masked]`. On the objects view, names the Defender exposure graph does not have are read from Microsoft Graph when you can read the directory; the NameSource column says which. Column headers are readable names, status and risk values show as coloured labels, and text too long for its column is cut short and shown in full when you point at it. Select a column header to sort by it, and select it again to reverse the order. Numbers sort by value and blanks stay last; the sort holds while you search, change the agent or refresh, and an export keeps the order shown.
 
-Every action and piece of work is written to `%LOCALAPPDATA%\Perception-Operation-Console\logs\console-<date>.log` (labels, counts and errors, no tenant data beyond them); an action that fails says why in a message box. Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
+Every action and piece of work is written to `%LOCALAPPDATA%\Perception-Operation-Console\logs\console-<date>.log` (labels, counts and errors, no tenant data beyond them); an action that fails says why in a message box. Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. The console keeps the last results of Home, Sessions and Agents for each tenant and period in `%LOCALAPPDATA%\Perception-Operation-Console\saved`, in files Windows encrypts so that only your Windows account on this computer can read them. When it opens or the period changes, it shows those at once, with **Saved results from** and the time at the top, and replaces them as each query returns. A query that fails leaves its saved results on screen and says so in the status bar. Start the console with `-NoSavedResults` to keep nothing on this computer and delete what was kept, or delete the folder. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
 
 ## Requirements
 
@@ -222,6 +222,7 @@ The queries in `queries/` are a copy of `queries/10-perception` in the AI-Agent-
 | `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
 | `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
 | `-AllowRun` | Gui | Run mode: the Playbooks page can start sessions from playbooks; asks for `Perception.Manage.All` |
+| `-NoSavedResults` | Gui | Keep no query results on this computer, and delete the ones kept |
 | `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
 
 ## Limitations
