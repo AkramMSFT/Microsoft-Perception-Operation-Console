@@ -578,6 +578,72 @@ Describe 'Perception MCP client' {
     }
 }
 
+Describe 'Approvals' {
+    BeforeAll {
+        $script:Ask = { param($Id, $When, $Prompt) [pscustomobject]@{ timestamp = $When; role = 'system'; type = 'agentMessage'; author = [pscustomobject]@{ role = 'agent'; id = 'a1' }
+                content = @([pscustomobject]@{ type = 'data'; data = [pscustomobject]@{ interactionId = $Id; kind = 'tool_permission'; prompt = $Prompt } }) } }
+        $script:Answer = { param($Id, $When) [pscustomobject]@{ timestamp = $When; role = 'user'; type = 'userMessage'; author = [pscustomobject]@{ role = 'user'; id = 'u-1' }
+                content = @([pscustomobject]@{ type = 'data'; data = [pscustomobject]@{ interactionId = $Id; decision = 'allow' } }) } }
+        $script:WaitSid = 'dddddddd-1111-2222-3333-444444444444'
+        $script:QuietSid = 'eeeeeeee-1111-2222-3333-444444444444'
+    }
+    It 'says how long a request has waited' {
+        Format-WaitTime 0.4 | Should -Be 'under 1 min'
+        Format-WaitTime 12 | Should -Be '12 min'
+        Format-WaitTime 185 | Should -Be '3 h 5 min'
+        Format-WaitTime (2 * 1440 + 250) | Should -Be '2 d 4 h'
+    }
+    It 'lists each request without a reply in the sessions waiting for input, with the session it belongs to' {
+        Mock Invoke-McpTool {
+            switch ($Name) {
+                'list_sessions' { [pscustomobject]@{ value = @(
+                            [pscustomobject]@{ id = $script:WaitSid; status = 'running'; statusDetail = 'waitingForInput'; displayName = 'Shield devices'; tags = @('playbookId=reduce-exposures-risk'); updatedAt = '2026-12-18T09:00:00Z' }
+                            [pscustomobject]@{ id = $script:QuietSid; status = 'running'; statusDetail = 'waitingForInput'; displayName = 'Quiet'; tags = @(); updatedAt = '2026-12-18T11:00:00Z' }) } }
+                'list_playbooks' { [pscustomobject]@{ value = @() } }
+                'list_agent_runs' { [pscustomobject]@{ value = @(
+                            [pscustomobject]@{ id = 'r-main'; status = 'succeeded'; statusDetail = 'completed'; agent = [pscustomobject]@{ displayName = 'Main Agent' } }
+                            [pscustomobject]@{ id = "r-$($Arguments.sessionId)"; status = 'running'; statusDetail = 'waitingForInput'; agent = [pscustomobject]@{ displayName = 'Risk Reduction Agent' } }) } }
+                'get_agent_run_messages' {
+                    if ($Arguments.agentRunId -ne "r-$($script:WaitSid)") { return [pscustomobject]@{ value = @() } }
+                    [pscustomobject]@{ value = @((& $script:Answer 'i1' '2026-12-18T09:30:00Z'), (& $script:Ask 'i2' '2026-12-18T10:00:00Z' "# Shielding plan`nBlock the port on 3 devices"), (& $script:Ask 'i1' '2026-12-18T09:00:00Z' 'First plan')) } }
+            }
+        }
+        $rows = @(Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)))
+        $rows.Count | Should -Be 2
+        $rows[0].Request | Should -Be 'Shielding plan'
+        $rows[0].Waiting | Should -Be '2 h 0 min'
+        $rows[0].Agent | Should -Be 'Risk Reduction Agent'
+        $rows[0].Kind | Should -Be 'tool permission'
+        $rows[0].Playbook | Should -Be 'Reduce exposures risk'
+        $rows[0].SessionId | Should -Be $script:WaitSid
+        $rows[0].InteractionId | Should -Be 'i2'
+        $rows[0].Content | Should -Match 'Block the port'
+        $rows[1].SessionId | Should -Be $script:QuietSid
+        $rows[1].Kind | Should -Be 'waiting for input'
+        $rows[1].Waiting | Should -Be '1 h 0 min'
+        Should -Invoke Invoke-McpTool -Times 1 -ParameterFilter { $Name -eq 'list_sessions' -and $Arguments.filter -eq "statusDetail eq 'waitingForInput'" }
+        Should -Invoke Invoke-McpTool -Times 0 -ParameterFilter { $Name -eq 'get_agent_run_messages' -and $Arguments.agentRunId -eq 'r-main' }
+    }
+    It 'returns nothing, and reads nothing more, when no session waits' {
+        Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
+        @(Get-PendingApprovals).Count | Should -Be 0
+        Should -Invoke Invoke-McpTool -Times 1 -Exactly
+    }
+    It 'reads with the read tools only' {
+        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
+        $body = [regex]::Match($code, '(?s)function Get-PendingApprovals \{.*?\n\}').Value
+        $body | Should -Not -BeNullOrEmpty
+        $body | Should -Not -Match 'Invoke-McpRequest|Invoke-Graph|review_permission|start_session|stop_session'
+        $script:McpReadTools | Should -Not -Contain 'review_permission'
+    }
+    It 'has an Approvals page with its controls' {
+        $script:ConsolePages | Should -Contain 'Approvals'
+        foreach ($u in 'NavApprovals', 'PageApprovals', 'ApprovalGrid', 'ApprovalDetail', 'ApprovalCheck', 'ApprovalOpen', 'ApprovalSession', 'ApprovalSearch', 'ApprovalCount', 'ApprovalExport', 'ApprovalChecked') {
+            $script:MainXaml | Should -Match "x:Name=`"$u`""
+        }
+    }
+}
+
 Describe 'Phase 4 pages' {
     It 'backs every Activity and Changes view with a bundled query' {
         foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }

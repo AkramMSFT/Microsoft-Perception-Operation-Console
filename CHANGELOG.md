@@ -6,6 +6,7 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 
 ### New features
 
+- **Approvals** page: the requests from agents that wait for a person, such as a shielding plan or a penetration test plan to approve, longest wait first, with the agent, playbook, session and how long each has waited, and the request in full. **Open in Defender** opens the session to answer it there. The page reads the Perception MCP server with its read tools only, when it opens and on **Check now**, and the menu shows how many requests wait.
 - **Run playbook...** starts a playbook that only the Defender portal offered, such as Reduce exposures risk, as soon as the Perception MCP server lists it and the console can send every input it needs. It is started through that server, with the same confirmation as any other start. Until then it stays listed with **Open in Defender** and the reason.
 
 ## 2026-12-17

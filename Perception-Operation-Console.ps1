@@ -2096,6 +2096,61 @@ function Get-TranscriptApproval {
     }
 }
 
+# How long something has waited, as people say it: 12 min, 3 h 5 min, 2 d 4 h.
+function Format-WaitTime {
+    param([double]$Minutes)
+    if ($Minutes -lt 1) { return 'under 1 min' }
+    $span = [TimeSpan]::FromMinutes([Math]::Floor($Minutes))
+    if ($span.TotalDays -ge 1) { return '{0} d {1} h' -f [int][Math]::Floor($span.TotalDays), $span.Hours }
+    if ($span.TotalHours -ge 1) { return '{0} h {1} min' -f [int][Math]::Floor($span.TotalHours), $span.Minutes }
+    '{0} min' -f $span.Minutes
+}
+
+# Requests waiting for a person: the sessions the MCP server lists as waiting for input, the agent runs in them that wait, and
+# each approval request in those runs that has no reply yet. A session that waits with no approval request in its transcript is
+# listed too, as waiting for input. Read with the read tools only; the requests are answered in the Defender portal.
+function Get-PendingApprovals {
+    param([int]$MaxSessions = 50, [datetime]$Now = (Get-Date).ToUniversalTime())
+    $sessions = @(Get-McpPaged -Name 'list_sessions' -Arguments @{ pageSize = 50; filter = "statusDetail eq 'waitingForInput'" } -Max $MaxSessions)
+    if (-not $sessions) { return @() }
+    $names = @{}
+    try { foreach ($p in @((Invoke-McpTool -Name 'list_playbooks').value | Where-Object { $_ })) { $names["$($p.uniqueName)"] = "$($p.displayName)" } } catch { Write-Verbose $_.Exception.Message }
+    foreach ($s in $sessions) {
+        $session = ConvertTo-McpSessionRow $s
+        $playbook = if ($names[$session.PlaybookKey]) { $names[$session.PlaybookKey] } elseif ($session.PlaybookKey) { $k = $session.PlaybookKey -replace '-', ' '; $k.Substring(0, 1).ToUpperInvariant() + $k.Substring(1) } else { '' }
+        $runs = @(Get-McpPaged -Name 'list_agent_runs' -Arguments @{ sessionId = "$($s.id)" })
+        $waiting = @($runs | Where-Object { "$($_.statusDetail)" -eq 'waitingForInput' })
+        if (-not $waiting) { $waiting = @($runs | Where-Object { "$($_.status)" -eq 'running' }) }
+        $found = [Collections.Generic.List[object]]::new()
+        foreach ($run in $waiting) {
+            $agent = if ($run.agent) { Get-AgentDisplayName "$($run.agent.displayName)" } else { '' }
+            $rows = @(Get-McpPaged -Name 'get_agent_run_messages' -Arguments @{ sessionId = "$($s.id)"; agentRunId = "$($run.id)"; pageSize = 200 } -Max 1000 | ForEach-Object { ConvertTo-TranscriptRow -Message $_ -Agent $agent -RunId "$($run.id)" } | Sort-Object Timestamp, Sequence)
+            foreach ($a in @(Get-TranscriptApproval -Rows $rows | Where-Object { -not $_.DecidedAt })) { $found.Add($a) }
+        }
+        if (-not $found.Count) {
+            $found.Add([pscustomobject]@{ RequestedAt = "$($s.updatedAt)"; Agent = (@($waiting | ForEach-Object { if ($_.agent) { Get-AgentDisplayName "$($_.agent.displayName)" } }) -join ', '); Kind = 'waiting for input'; Request = 'The session waits for input that its transcript does not show as an approval request: open it in Defender.'; InteractionId = ''; Content = '' })
+        }
+        foreach ($a in $found) {
+            $minutes = ''
+            try { $minutes = [Math]::Round(($Now - [datetimeoffset]::Parse("$($a.RequestedAt)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime).TotalMinutes, 0) } catch { Write-Verbose 'Unreadable request time.' }
+            [pscustomobject][ordered]@{
+                Waiting       = if ("$minutes" -ne '') { Format-WaitTime $minutes } else { '' }
+                Request       = "$($a.Request)"
+                Agent         = "$($a.Agent)"
+                Kind          = ("$($a.Kind)" -replace '_', ' ')
+                Playbook      = $playbook
+                Session       = $session.SessionName
+                Inputs        = $session.Inputs
+                RequestedAt   = $(if ("$($a.RequestedAt)") { try { ConvertTo-UtcText ([datetimeoffset]::Parse("$($a.RequestedAt)", [Globalization.CultureInfo]::InvariantCulture)) } catch { "$($a.RequestedAt)" } } else { '' })
+                WaitedMinutes = $minutes
+                SessionId     = $session.SessionId
+                InteractionId = "$($a.InteractionId)"
+                Content       = "$($a.Content)"
+            }
+        }
+    }
+}
+
 # The whole transcript of a session: every message of every agent run, oldest first.
 function Get-SessionTranscript {
     param([string]$SessionId, [int]$MaxMessagesPerRun = 5000)
@@ -3107,6 +3162,7 @@ STYLES
           <RadioButton x:Name="NavChanges" Content="Changes" Tag="&#xE81C;" GroupName="nav" Style="{StaticResource Nav}"/>
           <TextBlock Text="OPERATE" Style="{StaticResource NavGroup}"/>
           <RadioButton x:Name="NavPlaybooks" Content="Playbooks" Tag="&#xE768;" GroupName="nav" Style="{StaticResource Nav}"/>
+          <RadioButton x:Name="NavApprovals" Content="Approvals" Tag="&#xE8FB;" GroupName="nav" Style="{StaticResource Nav}"/>
           <Button x:Name="RunsButton" Style="{StaticResource NavButton}" Visibility="Collapsed" ToolTip="Sessions started from this console, with their status and results">
             <DockPanel>
               <TextBlock DockPanel.Dock="Left" Text="&#xE916;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Soft}" VerticalAlignment="Center" Margin="0,0,12,0"/>
@@ -3231,6 +3287,27 @@ STYLES
         </DockPanel>
         <TextBlock x:Name="PlaybookCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
         <DataGrid x:Name="PlaybookGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageApprovals" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Approvals" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Requests from agents that wait for a person, longest wait first. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Sessions that Perception lists as waiting for input, and each approval request in them that has no reply yet: a plan to approve, or an action an agent wants to take. Read from the Perception MCP server with its read tools only, after a sign-in in the browser. The console does not answer requests: Open in Defender opens the session, where the request is approved, rejected or redirected by someone with the permission it needs."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <TextBlock x:Name="ApprovalChecked" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <Button x:Name="ApprovalCheck" Content="Check now" Style="{StaticResource Btn}"/>
+            <Button x:Name="ApprovalSession" Content="Details..." Style="{StaticResource Btn}"/>
+            <Button x:Name="ApprovalExport" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the requests shown to a CSV file"/>
+            <Button x:Name="ApprovalOpen" Content="Open in Defender" Style="{StaticResource BtnAccent}" Margin="0" ToolTip="Open the session in the Defender portal to answer the request"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBox x:Name="ApprovalSearch" Width="300" Style="{StaticResource Search}" Tag="Search requests" ToolTip="Search every column, for example an agent or playbook name"/>
+          </StackPanel>
+        </DockPanel>
+        <TextBlock x:Name="ApprovalCount" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
+        <Border DockPanel.Dock="Bottom" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="6" Margin="0,10,0,0" Height="200">
+          <TextBox x:Name="ApprovalDetail" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" BorderThickness="0" Background="Transparent" Foreground="{StaticResource Ink}" Padding="10"/>
+        </Border>
+        <DataGrid x:Name="ApprovalGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageActivity" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Activity" Style="{StaticResource PageTitle}"/>
@@ -3823,7 +3900,7 @@ function Show-HomeCards {
     }
 }
 
-$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Activity', 'Changes', 'Coverage')
+$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Approvals', 'Activity', 'Changes', 'Coverage')
 
 function Select-ConsolePage {
     param([string]$Name)
@@ -3865,6 +3942,51 @@ function Start-PlaybookLoad {
     Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $load -OnDone {
         param($out, $err, $next)
         if ($err) { Set-ConsoleStatus "No playbooks: $err"; return }
+        $script:McpToken = @($out)[-1]
+        & $next
+    }
+}
+
+# Approvals page: requests waiting for a person, read from the MCP server when the page opens and on Check now.
+$script:ApprovalRows = $null
+
+function Show-ApprovalList {
+    $all = $script:ApprovalRows
+    $rows = @(Select-MatchingRows -Rows @($all) -Text $script:Ui.ApprovalSearch.Text)
+    $script:Ui.ApprovalGrid.ItemsSource = $rows
+    $script:Ui.ApprovalCount.Text = if ($null -eq $all) { 'Select Check now to read waiting requests from the Perception MCP server.' }
+                                    elseif (-not @($all).Count) { 'Nothing is waiting for a person.' }
+                                    else { '{0:N0} of {1:N0} requests waiting' -f $rows.Count, @($all).Count }
+    $script:Ui.NavApprovals.Content = if (@($all).Count) { 'Approvals ({0})' -f @($all).Count } else { 'Approvals' }
+    Show-ApprovalDetail
+}
+
+function Show-ApprovalDetail {
+    $r = $script:Ui.ApprovalGrid.SelectedItem
+    $script:Ui.ApprovalDetail.Text = if (-not $r) { 'Select a request to read it in full.' }
+                                     elseif ("$($r.Content)".Trim()) { "$($r.Content)" }
+                                     else { "$($r.Request)" }
+}
+
+function Start-ApprovalLoad {
+    $load = {
+        Set-ConsoleStatus 'Reading requests waiting for a person from the Perception MCP server...'
+        $script:Ui.ApprovalCheck.IsEnabled = $false
+        Start-ConsoleWork -Label 'approvals' -Command 'Get-PendingApprovals' -OnDone {
+            param($out, $err)
+            $script:Ui.ApprovalCheck.IsEnabled = $true
+            if ($err) { Set-ConsoleStatus "Waiting requests could not be read: $err"; return }
+            $script:ApprovalRows = @($out | Where-Object { $null -ne $_ } | Sort-Object @{ Expression = { if ("$($_.WaitedMinutes)" -ne '') { [double]$_.WaitedMinutes } else { 0 } }; Descending = $true })
+            $script:Ui.ApprovalChecked.Text = 'Checked {0:HH:mm} UTC' -f (Get-Date).ToUniversalTime()
+            Show-ApprovalList
+            Set-ConsoleStatus $(if (@($script:ApprovalRows).Count) { '{0} requests are waiting for a person.' -f @($script:ApprovalRows).Count } else { 'Nothing is waiting for a person.' })
+        }
+    }
+    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load; return }
+    Set-ConsoleStatus 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
+    Start-ConsoleWork -Label 'approvals sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $load -OnDone {
+        param($out, $err, $next)
+        if ($err) { Set-ConsoleStatus "No waiting requests: $err"; return }
         $script:McpToken = @($out)[-1]
         & $next
     }
@@ -4983,6 +5105,15 @@ function Show-Console {
     $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $script:Ui.NavPlaybooks.Add_Checked({ Invoke-ConsoleAction 'Open Playbooks' { Select-ConsolePage 'Playbooks'; Show-PlaybookList } })
     $script:Ui.PlaybookLoad.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
+    $script:Ui.NavApprovals.Add_Checked({ Invoke-ConsoleAction 'Open Approvals' { Select-ConsolePage 'Approvals'; Show-ApprovalList; if ($null -eq $script:ApprovalRows) { Start-ApprovalLoad } } })
+    $script:Ui.ApprovalCheck.Add_Click({ Invoke-ConsoleAction 'Check approvals' { Start-ApprovalLoad } })
+    $script:Ui.ApprovalSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search approvals' { Show-ApprovalList } })
+    $script:Ui.ApprovalGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Show request' { Show-ApprovalDetail } })
+    $script:Ui.ApprovalOpen.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } else { Set-ConsoleStatus 'Select a request first.' } } })
+    $script:Ui.ApprovalSession.Add_Click({ Invoke-ConsoleAction 'Open session' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Show-SessionWindow (Get-CallSessionRow ([pscustomobject]@{ SessionId = $r.SessionId; Started = ''; AgentName = $r.Agent })) } else { Set-ConsoleStatus 'Select a request first.' } } })
+    $script:Ui.ApprovalGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
+    $script:Ui.ApprovalExport.Add_Click({ Invoke-ConsoleAction 'Export approvals' { Save-GridRows -Rows (Get-GridRows $script:Ui.ApprovalGrid) -Name 'perception-waiting-requests.csv' } })
+    Set-RowActions -Grid $script:Ui.ApprovalGrid -Actions @(@('Open in Defender', $script:Ui.ApprovalOpen), @('Details...', $script:Ui.ApprovalSession))
     if ($AllowRun) {
         $script:Ui.PlaybookRun.Visibility = 'Visible'
         $script:Ui.RunModeBadge.Visibility = 'Visible'
