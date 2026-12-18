@@ -1243,6 +1243,77 @@ Describe 'Run mode' {
         @($rows | Where-Object Playbook -EQ 'Close identity attack paths used in your environment').Count | Should -Be 1
         $rows.Count | Should -Be 4
     }
+    Context 'portal-only playbooks the MCP server starts to list' {
+        BeforeEach {
+            $script:McpAccessToken = 'mcp-token'
+            $script:Pid1 = 'aaaaaaaa-1111-2222-3333-444444444444'
+            $script:Pid2 = 'bbbbbbbb-1111-2222-3333-444444444444'
+            Mock Get-GraphAll { [pscustomobject]@{ id = 'p1'; uniqueName = 'triage-alert'; displayName = 'Triage alert'; acceptedInputTypes = @('defenderAlertId') } }
+        }
+        AfterEach { $script:McpAccessToken = $null }
+        It 'unlocks a playbook once the MCP server lists it with inputs the console sends' {
+            Mock Invoke-McpTool { [pscustomobject]@{ value = @(
+                        [pscustomobject]@{ id = $script:Pid1; uniqueName = 'reduce-exposures-risk'; displayName = 'Reduce exposures risk'; description = 'Plan fixes.'; triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ key = 'incident'; displayName = 'Incident'; acceptedInputTypes = @('defenderIncidentId'); required = $true }) }) }
+                        [pscustomobject]@{ id = $script:Pid2; uniqueName = 'phishing-resistant-mfa'; displayName = 'Reduce credential phishing risk'; triggers = @([pscustomobject]@{ inputs = @() }) }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
+            $rows = @(Get-RunPlaybooks)
+            $r = @($rows | Where-Object Playbook -EQ 'Reduce exposures risk')[0]
+            $r.CanRun | Should -BeTrue
+            $r.Via | Should -Be 'Mcp'
+            $r.Id | Should -Be $script:Pid1
+            @($r.Kinds) | Should -Be @('defenderIncidentId')
+            $r.Description | Should -Be 'Plan fixes.'
+            Test-RunInput -Playbook $r -Kind 'defenderIncidentId' -Value '42' | Should -BeNullOrEmpty
+            $phish = @($rows | Where-Object Playbook -EQ 'Reduce credential phishing risk')[0]
+            $phish.CanRun | Should -BeTrue
+            $phish.Inputs | Should -Be 'None'
+            $paths = @($rows | Where-Object Playbook -EQ 'Close identity attack paths used in your environment')[0]
+            $paths.CanRun | Should -BeFalse
+            $paths.Reason | Should -BeLike 'The Perception API does not offer it yet*'
+        }
+        It 'keeps it in the portal when it needs an input the console does not send' {
+            Mock Invoke-McpTool { [pscustomobject]@{ value = @([pscustomobject]@{ id = $script:Pid1; uniqueName = 'reduce-exposures-risk'; displayName = 'Reduce exposures risk'; triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ key = 'exposures'; displayName = 'Exposure recommendations'; acceptedInputTypes = @('exposuresRiskRequest'); required = $true }) }) }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
+            $r = @(Get-RunPlaybooks | Where-Object Playbook -EQ 'Reduce exposures risk')[0]
+            $r.CanRun | Should -BeFalse
+            $r.Reason | Should -BeLike '*takes exposure recommendations, which the console does not send yet: start it in the Defender portal'
+        }
+        It 'does not ask the MCP server, or open a sign-in, without an MCP sign-in' {
+            $script:McpAccessToken = $null
+            Mock Invoke-McpTool { throw 'must not be called' }
+            @(Get-RunPlaybooks | Where-Object CanRun).Count | Should -Be 1
+            Should -Invoke Invoke-McpTool -Times 0
+        }
+        It 'keeps the portal list when the MCP server cannot be read' {
+            Mock Invoke-McpTool { throw 'unavailable' }
+            @(Get-RunPlaybooks | Where-Object Playbook -EQ 'Reduce exposures risk')[0].CanRun | Should -BeFalse
+        }
+        It 'starts an unlocked playbook with one start_session call and nothing through Graph' {
+            $p = [pscustomobject]@{ Playbook = 'Reduce exposures risk'; CanRun = $true; Via = 'Mcp'; Id = $script:Pid1; Kinds = @('defenderIncidentId'); McpInputs = @([pscustomobject]@{ Key = 'incident'; Types = @('defenderIncidentId') }) }
+            Mock Connect-PerceptionMcp { }
+            Mock Invoke-Graph { throw 'must not be called' }
+            Mock Invoke-McpRequest { [pscustomobject]@{ structuredContent = [pscustomobject]@{ id = 'cccccccc-1111-2222-3333-444444444444'; status = 'running'; statusDetail = 'inProgress' } } }
+            $r = Start-PerceptionSession -Playbook $p -Kind 'defenderIncidentId' -Value ' 42 '
+            $r.SessionId | Should -Be 'cccccccc-1111-2222-3333-444444444444'
+            $r.Status | Should -Be 'running, inProgress'
+            Should -Invoke Invoke-McpRequest -Times 1 -Exactly -ParameterFilter {
+                $Method -eq 'tools/call' -and $Params.name -eq 'start_session' -and $Params.arguments.playbookId -eq $script:Pid1 -and $Params.arguments.method -eq 'manual' -and
+                @($Params.arguments.inputs).Count -eq 1 -and $Params.arguments.inputs[0].key -eq 'incident' -and $Params.arguments.inputs[0].type -eq 'defenderIncidentId' -and $Params.arguments.inputs[0].values[0] -eq '42'
+            }
+            Should -Invoke Invoke-Graph -Times 0
+        }
+        It 'sends nothing when the MCP sign-in has expired' {
+            $script:McpAccessToken = $null
+            $p = [pscustomobject]@{ Playbook = 'Reduce credential phishing risk'; CanRun = $true; Via = 'Mcp'; Id = $script:Pid2; Kinds = @(); McpInputs = @() }
+            Mock Invoke-McpRequest { throw 'must not be called' }
+            { Start-PerceptionSession -Playbook $p -Kind '' -Value '' } | Should -Throw '*has expired*'
+            Should -Invoke Invoke-McpRequest -Times 0
+        }
+        It 'calls start_session in one place only, and never through the read-only tool call' {
+            $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
+            ([regex]::Matches($code, "name = 'start_session'")).Count | Should -Be 1
+            $script:McpReadTools | Should -Not -Contain 'start_session'
+            { Invoke-McpTool -Name 'start_session' } | Should -Throw '*not one this read-only tool calls*'
+        }
+    }
     It 'asks for the permission that starts sessions only when Run mode is on' {
         Get-RequiredScope -Mode 'Gui' | Should -Not -Contain 'Perception.Manage.All'
         Get-RequiredScope -Mode 'Gui' -AllowRun | Should -Contain 'Perception.Manage.All'

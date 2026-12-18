@@ -2,6 +2,12 @@
 
 What changed in the Microsoft Perception Operation Console, newest first. The tool has no version numbers: `main` is always the latest, and each entry is dated.
 
+## 2026-12-18
+
+### New features
+
+- **Run playbook...** starts a playbook that only the Defender portal offered, such as Reduce exposures risk, as soon as the Perception MCP server lists it and the console can send every input it needs. It is started through that server, with the same confirmation as any other start. Until then it stays listed with **Open in Defender** and the reason.
+
 ## 2026-12-17
 
 ### New features

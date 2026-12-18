@@ -1243,7 +1243,8 @@ function Complete-Pack {
 # Perception MCP: the session transcript. The MCP server is the only documented source of what agents said and did inside a
 # session: their messages, tool requests and outputs, and permission requests and answers. It takes a delegated token for the
 # Security Copilot API, a different resource from Microsoft Graph, so it needs a sign-in of its own.
-# Read-only: only the tools below can be called; starting or stopping a session is refused.
+# Read-only: only the tools below can be called. The one exception is start_session, in Run mode, for a playbook that only this
+# server offers (see Start-McpPlaybookSession).
 # ---------------------------------------------------------------------------------------------
 $script:McpEndpoint = 'https://perception.microsoft.com/mcp'
 $script:McpScope = 'https://api.securitycopilot.microsoft.com/Perception.Operate.All'
@@ -1485,7 +1486,13 @@ function Invoke-McpTool {
     param([string]$Name, [hashtable]$Arguments = @{})
     if ($script:McpReadTools -notcontains $Name) { throw "The MCP tool $Name is not one this read-only tool calls." }
     Connect-PerceptionMcp
-    $result = Invoke-McpRequest -Method 'tools/call' -Params @{ name = $Name; arguments = $Arguments }
+    ConvertFrom-McpToolResult -Name $Name -Result (Invoke-McpRequest -Method 'tools/call' -Params @{ name = $Name; arguments = $Arguments })
+}
+
+# The structured result of an MCP tool call, or its text parsed as JSON when it is JSON.
+function ConvertFrom-McpToolResult {
+    param([string]$Name, [object]$Result)
+    $result = $Result
     $text = (@($result.content) | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join "`n"
     if ($result.PSObject.Properties['isError'] -and $result.isError) { throw "MCP tool $Name failed: $text" }
     if ($result.PSObject.Properties['structuredContent'] -and $null -ne $result.structuredContent) { return $result.structuredContent }
@@ -1610,7 +1617,8 @@ function Get-PlaybookData {
 
 # ---------------------------------------------------------------------------------------------
 # Run mode. The console changes nothing unless it is started with -AllowRun. Then the Playbooks page can start a session from a
-# playbook through the Perception API in Microsoft Graph, which logs every call with the person who made it. Only playbooks whose
+# playbook through the Perception API in Microsoft Graph, which logs every call with the person who made it. A playbook that only the
+# Defender portal offered is started through the Perception MCP server once that server lists it (see Update-PortalOnlyPlaybooks). Only playbooks whose
 # inputs are all incidents, alerts, threat intelligence articles or keywords can be started here; playbooks that take Azure scopes
 # or web application targets assess or change the environment and are started in the Defender portal.
 # ---------------------------------------------------------------------------------------------
@@ -1645,6 +1653,8 @@ function ConvertTo-RunPlaybookRow {
         WebUrl      = if ("$($Definition.webUrl)" -match '^https://security\.microsoft\.com/') { "$($Definition.webUrl)" } else { 'https://security.microsoft.com/perception' }
         Id          = "$($Definition.id)"
         UniqueName  = "$($Definition.uniqueName)"
+        Via         = 'Graph'
+        McpInputs   = @()
     }
 }
 
@@ -1662,10 +1672,43 @@ function Get-RunPlaybooks {
             [pscustomobject][ordered]@{
                 Playbook = $_.Playbook; Description = $_.Description; Inputs = $_.Inputs; CanRun = $false
                 Reason = 'The Perception API does not offer it yet: start it in the Defender portal'
-                Kinds = @(); WebUrl = 'https://security.microsoft.com/perception/playbooks'; Id = ''; UniqueName = $_.UniqueName
+                Kinds = @(); WebUrl = 'https://security.microsoft.com/perception/playbooks'; Id = ''; UniqueName = $_.UniqueName; Via = ''; McpInputs = @()
             }
         })
-    @($listed + $portal | Sort-Object Playbook)
+    @($listed + @(Update-PortalOnlyPlaybooks -Rows $portal) | Sort-Object Playbook)
+}
+
+# A playbook only the portal offered becomes one the console starts as soon as the Perception MCP server lists it, provided the
+# console can send every input it needs. The server is asked only when the console is already signed in to it, so this never
+# opens a sign-in; when it cannot be asked, the playbook stays one to start in the portal.
+function Update-PortalOnlyPlaybooks {
+    param([object[]]$Rows)
+    if (-not @($Rows).Count -or -not $script:McpAccessToken) { return $Rows }
+    try { $offered = @((Invoke-McpTool -Name 'list_playbooks').value | Where-Object { $_ }) } catch { Write-Verbose $_.Exception.Message; return $Rows }
+    foreach ($row in $Rows) {
+        $m = @($offered | Where-Object { ($row.UniqueName -and "$($_.uniqueName)" -eq $row.UniqueName) -or "$($_.displayName)" -eq $row.Playbook }) | Select-Object -First 1
+        if (-not $m -or "$($m.id)" -notmatch $script:GuidPattern) { continue }
+        $defs = @($m.triggers | ForEach-Object { $_.inputs } | Where-Object { $_ })
+        $known = { param($d) @($d.acceptedInputTypes | Where-Object { $script:RunInputKinds.Contains("$_") }) }
+        $usable = @($defs | Where-Object { (& $known $_).Count -and -not $_.displayNameRequired })
+        $unsent = @($defs | Where-Object { $_.required -and $_ -notin $usable })
+        $required = @($defs | Where-Object { $_.required -and @($_.acceptedInputTypes) -notcontains 'azureSubscriptionId' })
+        $row.Inputs = if ($defs) { (@($defs | ForEach-Object { "$($_.displayName)" }) -join ', ') } else { 'None' }
+        if ($unsent.Count -or $required.Count -gt 1) {
+            $what = if ($unsent.Count) { @($unsent | ForEach-Object { "$($_.displayName)".ToLowerInvariant() }) -join ' and ' } else { 'more than one input' }
+            $row.Reason = "Perception now offers it to other tools, but it takes $what, which the console does not send yet: start it in the Defender portal"
+            continue
+        }
+        $row.CanRun = $true
+        $row.Reason = ''
+        $row.Via = 'Mcp'
+        $row.Id = "$($m.id)"
+        $row.Kinds = @($usable | ForEach-Object { & $known $_ } | Select-Object -Unique)
+        $row.McpInputs = @($usable | ForEach-Object { [pscustomobject]@{ Key = "$($_.key)"; Types = @(& $known $_) } })
+        if ("$($m.description)".Trim()) { $row.Description = "$($m.description)".Trim() }
+        if ("$($m.webUrl)" -match '^https://security\.microsoft\.com/') { $row.WebUrl = "$($m.webUrl)" }
+    }
+    $Rows
 }
 
 # Why an input cannot be sent, or an empty string when it can.
@@ -1768,12 +1811,37 @@ function Get-RunInputChoices {
     [pscustomobject]@{ Kind = $Kind; Choices = @($choices | Sort-Object When -Descending); Note = ($notes -join ' ') }
 }
 
+# The start_session arguments for a playbook started through the MCP server: each input goes under the key the playbook names.
+function New-McpStartArguments {
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    $inputs = [Collections.Generic.List[object]]::new()
+    $sent = $false
+    foreach ($def in @($Playbook.McpInputs)) {
+        if (-not $sent -and $Kind -and @($def.Types) -contains $Kind) { $inputs.Add(@{ key = $def.Key; type = $Kind; values = @("$Value".Trim()) }); $sent = $true }
+        elseif (@($def.Types) -contains 'azureSubscriptionId' -and "$Subscription".Trim()) { $inputs.Add(@{ key = $def.Key; type = 'azureSubscriptionId'; values = @("$Subscription".Trim()) }) }
+    }
+    @{ playbookId = "$($Playbook.Id)"; inputs = $inputs.ToArray(); method = 'manual' }
+}
+
+# Start a session through the MCP server. It is called once and never retried: a second call after a timeout can start a second
+# session. It needs the MCP sign-in the console already holds, so it never opens one.
+function Start-McpPlaybookSession {
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    if ($Playbook.Via -ne 'Mcp' -or "$($Playbook.Id)" -notmatch $script:GuidPattern) { throw "$($Playbook.Playbook) is not started through the Perception MCP server." }
+    if (-not $script:McpAccessToken) { throw 'The sign-in to the Perception MCP server has expired. Sign in to it again, reopen Run playbook and start the session.' }
+    Connect-PerceptionMcp
+    $arguments = New-McpStartArguments -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
+    ConvertFrom-McpToolResult -Name 'start_session' -Result (Invoke-McpRequest -Method 'tools/call' -Params @{ name = 'start_session'; arguments = $arguments })
+}
+
 # Start a session as the signed-in user. Perception starts it in the background; the session records the user as its initiator.
 function Start-PerceptionSession {
     param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
     $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
     if ($problem) { throw $problem }
-    $created = Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription)
+    $created = if ($Playbook.Via -eq 'Mcp') { Start-McpPlaybookSession -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription }
+    else { Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription) }
+    if (-not "$($created.id)") { throw "Perception did not return a session id. Check Sessions before starting it again, so it is not started twice." }
     [pscustomobject]@{
         SessionId = "$($created.id)"
         Status    = (@("$($created.status)", "$($created.statusDetail)") | Where-Object { $_ }) -join ', '
@@ -4415,7 +4483,8 @@ function Show-RunWindow {
             if ($kind -eq 'azureIdentityId') { $lines += "Managed identity: $(if ($x.RunPick.SelectedItem -and $x.RunPick.SelectedItem.Value -eq $value) { $x.RunPick.SelectedItem.Label } else { $value })" }
             elseif ($kind -and $kind -ne 'azureSubscriptionId') { $lines += "$($script:RunInputKinds[$kind]): $value" }
             $what = if ($lines) { $lines -join "`n" } else { 'No input' }
-            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
+            $via = if ($p.Via -eq 'Mcp') { "`nStarted through: the Perception MCP server" } else { '' }
+            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what$via`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone."
             if ([Windows.MessageBox]::Show($text, 'Run a playbook', 'YesNo', 'Question', 'No') -ne 'Yes') { $x.RunNote.Text = 'Not started.'; return }
             $x.RunStart.IsEnabled = $false
             $x['RunWhat'] = ($what -replace "`n", '; ')
