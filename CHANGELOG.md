@@ -2,6 +2,27 @@
 
 What changed in the Microsoft Perception Operation Console, newest first. The tool has no version numbers: `main` is always the latest, and each entry is dated.
 
+## 2026-12-23
+
+### New features
+
+- **The Playbooks page lists every playbook and says which can be run from the console.** The new **Run here** and **How to run** columns say whether **Run playbook...** can start it, or why it is started in the Defender portal. The page now joins the Perception MCP server, the Perception API and the playbooks only the portal offers, because none of them lists every playbook. New in the list: Hunt for a threat, Remediate incident, Detect emerging threats and Reduce exposures risk. A playbook that only a session names is listed too.
+- **Run playbook...** opens on the playbook selected on the Playbooks page, marks the ones to start in the Defender portal, and opens that playbook's own page there.
+
+### Changes
+
+- Before it starts Reduce credential phishing risk or Close identity attack paths used in your environment, the console says that they can propose Conditional Access policies and that emergency access accounts are not excluded automatically.
+- **Light and dark mode switch at once.** The button beside Refresh now offers **Light**, **Dark** and **Use Windows setting**, and the console and its open windows change on the spot. Before, the console closed and opened again.
+
+### Bug fixes
+
+- **Run playbook...** said that a playbook was not offered yet when the console was only not signed in to the Perception MCP server. It now says to select **Load playbooks** first.
+- **Run playbook...** no longer shows an empty list of recent items for a playbook that takes no input.
+- With **Last 30 days** chosen, the Playbooks page counted only the sessions of the last 7 days, because the Perception MCP server returns no older ones. The older sessions now come from the Perception API.
+- For the same reason, the **Approvals** page left out requests that had waited longer than 7 days. It now goes back 30 days.
+- Sessions of Hunt for a threat and Reduce exposures risk show the playbook's name instead of its id in words.
+- In dark mode the right-click menu no longer shows a light strip and a light line, and the list of recent items in **Run playbook...** no longer turns white while it is unavailable.
+
 ## 2026-12-18
 
 ### New features

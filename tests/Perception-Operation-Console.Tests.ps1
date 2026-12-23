@@ -594,6 +594,7 @@ Describe 'Approvals' {
         Format-WaitTime (2 * 1440 + 250) | Should -Be '2 d 4 h'
     }
     It 'lists each request without a reply in the sessions waiting for input, with the session it belongs to' {
+        Mock Get-PerceptionSessionList { }
         Mock Invoke-McpTool {
             switch ($Name) {
                 'list_sessions' { [pscustomobject]@{ value = @(
@@ -624,7 +625,20 @@ Describe 'Approvals' {
         Should -Invoke Invoke-McpTool -Times 1 -ParameterFilter { $Name -eq 'list_sessions' -and $Arguments.filter -eq "statusDetail eq 'waitingForInput'" }
         Should -Invoke Invoke-McpTool -Times 0 -ParameterFilter { $Name -eq 'get_agent_run_messages' -and $Arguments.agentRunId -eq 'r-main' }
     }
+    It 'includes a session that has waited longer than the 7 days the MCP server lists' {
+        Mock Get-PerceptionSessionList {
+            [pscustomobject]@{ id = $script:QuietSid; status = 'running'; statusDetail = 'waitingForInput'; displayName = 'Old'; tags = @('playbookId=reduce-exposures-risk'); createdDateTime = [datetime]'2026-12-08T10:00:00Z'; lastModifiedDateTime = [datetime]'2026-12-08T12:00:00Z' }
+            [pscustomobject]@{ id = $script:WaitSid; status = 'succeeded'; statusDetail = 'completed'; displayName = 'Done'; tags = @(); createdDateTime = [datetime]'2026-12-07T10:00:00Z' }
+        }
+        Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
+        $rows = @(Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)))
+        $rows.Count | Should -Be 1
+        $rows[0].SessionId | Should -Be $script:QuietSid
+        $rows[0].Playbook | Should -Be 'Reduce exposures risk'
+        $rows[0].Waiting | Should -Be '10 d 0 h'
+    }
     It 'returns nothing, and reads nothing more, when no session waits' {
+        Mock Get-PerceptionSessionList { }
         Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
         @(Get-PendingApprovals).Count | Should -Be 0
         Should -Invoke Invoke-McpTool -Times 1 -Exactly
@@ -874,17 +888,71 @@ Describe 'Grid columns' {
     }
     It 'opens every window in the light and the dark theme' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
         Add-Type -AssemblyName PresentationFramework
-        $keep = $script:Theme
+        Initialize-ToneConverter
         try {
             foreach ($theme in 'Light', 'Dark') {
-                $script:Theme = $theme
+                Set-ConsoleTheme $theme
                 foreach ($xaml in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml) {
                     $win = New-ConsoleWindow $xaml
                     $win.Background.Color.ToString() | Should -Be ('#FF' + $script:ThemePalette[$theme].Canvas.TrimStart('#'))
                     $win.Close()
                 }
             }
-        } finally { $script:Theme = $keep }
+        } finally { Set-ConsoleTheme 'Light' }
+    }
+    It 'recolours open windows at once, both ways, with their cards and labels' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        Initialize-ToneConverter
+        try {
+            Set-ConsoleTheme 'Light'
+            $win = New-ConsoleWindow $script:MainXaml
+            $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml; $script:Ui['Window'] = $win
+            Mock Get-HomeCards { [pscustomobject]@{ Title = 'Sample'; Value = '3'; Note = 'A note'; Tone = 'bad'; Icon = '!'; Target = 'Sessions' } }
+            Show-HomeCards
+            $card = $script:Ui.Cards.Children[0]; $label = New-ToneLabel -Text 'failed'
+            foreach ($theme in 'Light', 'Dark', 'Light') {
+                Set-ConsoleTheme $theme
+                $c = $script:ThemePalette[$theme]
+                $seen = $win.Background, $script:Ui.Account.Foreground, $card.Background, $card.BorderBrush, $card.Child.Children[0].Background, $card.Child.Children[1].Children[1].Foreground, $label.Background, $label.Child.Foreground
+                @($seen | ForEach-Object { '#' + $_.Color.ToString().Substring(3) }) | Should -Be @($c.Canvas, $c.Muted, $c.Surface, $c.Line, $c[(Get-CardColors 'bad').Edge], $c.Ink, $c.BadBg, $c.BadFg)
+            }
+            $win.Close()
+        } finally { $script:Ui = $null; Set-ConsoleTheme 'Light' }
+    }
+    It 'colours windows only with live references to the theme' {
+        $names = @($script:ThemePalette.Light.Keys)
+        foreach ($xaml in $script:ConsoleStyles, $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml) {
+            $xaml | Should -Not -Match ('\{StaticResource (' + ($names -join '|') + ')\}')
+            $xaml | Should -Not -Match '="#[0-9A-Fa-f]{6}"'
+            foreach ($m in [regex]::Matches($xaml, '\{DynamicResource (\w+)\}')) { $m.Groups[1].Value | Should -BeIn $names }
+        }
+    }
+    It 'offers light, dark and the Windows setting, and applies and keeps the choice' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        Initialize-ToneConverter
+        $keep = $script:DataRoot
+        try {
+            $script:DataRoot = Join-Path $TestDrive 'theme'
+            Mock Get-ItemPropertyValue { 0 }
+            $script:ThemeChoice = Get-ThemeChoice
+            $script:ThemeChoice | Should -Be 'System'
+            $win = New-ConsoleWindow $script:MainXaml
+            $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml; $script:Ui['Window'] = $win
+            $menu = New-ThemeMenu -Button $script:Ui.ThemeButton
+            @($menu.Items | ForEach-Object { [Windows.Automation.AutomationProperties]::GetName($_) }) | Should -Be @('Light', 'Dark', 'Use Windows setting')
+            @($menu.Items | Where-Object { $_.Header.Children[0].Text }).Tag | Should -Be 'System'
+            foreach ($case in @(0, 'Light', 'Light'), @(1, 'Dark', 'Dark'), @(2, 'Dark', 'System')) {
+                $menu.Items[$case[0]].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+                $script:Theme | Should -Be $case[1]
+                Get-ThemeChoice | Should -Be $case[2]
+            }
+            Mock Get-ItemPropertyValue { 1 }
+            Sync-SystemTheme
+            $script:Theme | Should -Be 'Light'
+            Select-ConsoleTheme 'Dark'; Sync-SystemTheme
+            $script:Theme | Should -Be 'Dark'
+            $win.Close()
+        } finally { $script:DataRoot = $keep; $script:Ui = $null; $script:ThemeChoice = 'System'; Set-ConsoleTheme 'Light' }
     }
     It 'has the same colours named in both themes' {
         @($script:ThemePalette.Light.Keys) | Should -Be @($script:ThemePalette.Dark.Keys)
@@ -1126,6 +1194,21 @@ Describe 'Playbooks' {
         $r.Inputs | Should -Be 'Threat intelligence trigger (defenderThreatIntelligenceId, required)'
         $r.PlaybookKey | Should -Be 'analyze-article'
     }
+    It 'says whether a playbook can be run from the console, and why not' {
+        $run = [pscustomobject]@{ Playbook = 'Extract threat intelligence'; UniqueName = 'analyze-article'; CanRun = $true; Via = 'Graph'; Description = ''; Reason = '' }
+        $r = ConvertTo-PlaybookRow -Playbook $pb -Run $run
+        $r.RunHere | Should -Be 'Available'
+        $r.HowToRun | Should -Be 'Run playbook... in Run mode'
+        $r.Description | Should -Be 'Extract threats.'
+        $run.Via = 'Mcp'
+        (ConvertTo-PlaybookRow -Playbook $pb -Run $run).HowToRun | Should -BeLike '*through the Perception MCP server'
+        $portal = ConvertTo-PlaybookRow -Run ([pscustomobject]@{ Playbook = 'Hunt'; UniqueName = 'hunt'; CanRun = $false; Reason = 'Portal reason'; Agents = 'Hunting Agent'; Inputs = 'None'; WebUrl = 'https://security.microsoft.com/x' })
+        $portal.RunHere, $portal.HowToRun, $portal.Agents, $portal.Inputs, $portal.PlaybookKey, $portal.PortalLink | Should -Be @('Portal only', 'Portal reason', 'Hunting Agent', '', 'hunt', 'https://security.microsoft.com/x')
+    }
+    It 'names the incident remediation agent as the portal does' {
+        ConvertTo-AgentDisplayName 'Microsoft.Defender.IncidentPrioritizationAgent' | Should -Be 'Incident Remediation Agent'
+        ConvertTo-AgentDisplayName 'Microsoft.Defender.ThreatHuntingAgent' | Should -Be 'Threat Hunting Agent'
+    }
     It 'reads the playbook, start method and inputs from a session, in UTC' {
         $m = ConvertTo-McpSessionRow $s1
         $m.PlaybookKey | Should -Be 'analyze-article'
@@ -1152,20 +1235,82 @@ Describe 'Playbooks' {
         $rows[1].Playbook | Should -Be ''
         $rows[1].Agents | Should -Be 'Recon Agent'
     }
-    It 'counts the sessions of each playbook in the period' {
-        Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = @($s1, ([pscustomobject]@{ id = 'old'; createdAt = '2020-01-01T00:00:00Z'; tags = @() })) } } }
-        Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
-        $d = Get-PlaybookData -Days 7
-        $d.Playbooks[0].Sessions | Should -Be 1
-        $d.Playbooks[0].Manual | Should -Be 1
-        @($d.Sessions).Count | Should -Be 1
-        $d.Sessions[0].Playbook | Should -Be 'Extract threat intelligence'
-    }
-    It 'names a playbook that is not in the catalog from its id' {
-        $s9 = [pscustomobject]@{ id = 'S9'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=reduce-exposures-risk') }
-        Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = @($s9) } } }
-        Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
-        (Get-PlaybookData -Days 7).Sessions[0].Playbook | Should -Be 'Reduce exposures risk (not in the playbook catalog)'
+    Context 'the list from every source' {
+        BeforeEach {
+            Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
+            $script:PageSessions = @($s1, ([pscustomobject]@{ id = 'old'; createdAt = '2020-01-01T00:00:00Z'; tags = @() }))
+            Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = $script:PageSessions } } }
+            Mock Get-GraphAll { [pscustomobject]@{ id = 'g1'; uniqueName = 'analyze-article'; displayName = 'Extract threat intelligence'; acceptedInputTypes = @('defenderThreatIntelligenceId') }
+                [pscustomobject]@{ id = 'g2'; uniqueName = 'detect-emerging-threats'; displayName = 'Detect emerging threats'; acceptedInputTypes = @('defenderThreatIntelligenceId') } }
+        }
+        It 'counts the sessions of each playbook in the period' {
+            $d = Get-PlaybookData -Days 7
+            $p = @($d.Playbooks | Where-Object PlaybookKey -EQ 'analyze-article')
+            $p.Count | Should -Be 1
+            $p[0].Sessions | Should -Be 1
+            $p[0].Manual | Should -Be 1
+            @($d.Sessions).Count | Should -Be 1
+            $d.Sessions[0].Playbook | Should -Be 'Extract threat intelligence'
+        }
+        It 'lists a playbook that only Microsoft Graph or only the portal offers, with whether it can be run here' {
+            $list = (Get-PlaybookData -Days 7).Playbooks
+            $detect = @($list | Where-Object PlaybookKey -EQ 'detect-emerging-threats')
+            $detect.Count | Should -Be 1
+            $detect[0].RunHere | Should -Be 'Available'
+            $detect[0].Agents | Should -Be 'Threat Intelligence Agent, Detection Authoring Agent'
+            $hunt = @($list | Where-Object PlaybookKey -EQ 'hunt-threat-activity')
+            $hunt.Count | Should -Be 1
+            $hunt[0].RunHere | Should -Be 'Portal only'
+            $hunt[0].HowToRun | Should -BeLike 'Only the Defender portal offers it so far, so start it there*'
+            $hunt[0].PortalLink | Should -Be 'https://security.microsoft.com/perception/playbooks?playbookId=hunt-threat-activity'
+            @($list | Where-Object PlaybookKey -EQ 'remediate-ai-driven-attack')[0].HowToRun | Should -BeLike '*does not list it in every tenant yet*'
+            @($list | Group-Object PlaybookKey | Where-Object Count -GT 1).Count | Should -Be 0
+            $list[0].RunHere | Should -Be 'Available'
+        }
+        It 'names the sessions of a playbook only the portal offers' {
+            $script:PageSessions = @([pscustomobject]@{ id = 'S8'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=hunt-threat-activity', 'method:Manual') })
+            $d = Get-PlaybookData -Days 7
+            $d.Sessions[0].Playbook | Should -Be 'Hunt for a threat'
+            @($d.Playbooks | Where-Object PlaybookKey -EQ 'hunt-threat-activity')[0].Sessions | Should -Be 1
+        }
+        It 'names and lists a playbook that only a session names' {
+            $script:PageSessions = @('S6', 'S7' | ForEach-Object { [pscustomobject]@{ id = $_; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=brand-new-thing') } })
+            $d = Get-PlaybookData -Days 7
+            $d.Sessions[0].Playbook | Should -Be 'Brand new thing (not in the playbook catalog)'
+            $new = @($d.Playbooks | Where-Object PlaybookKey -EQ 'brand-new-thing')
+            $new.Count | Should -Be 1
+            $new[0].Sessions | Should -Be 2
+            $new[0].RunHere | Should -Be 'Portal only'
+        }
+        It 'still lists the playbooks, as not checked, when Microsoft Graph cannot be read' {
+            Mock Get-GraphAll { throw 'Forbidden' }
+            $list = (Get-PlaybookData -Days 7).Playbooks
+            @($list | Where-Object PlaybookKey -EQ 'analyze-article').Count | Should -Be 1
+            @($list.RunHere | Select-Object -Unique) | Should -Be @('Not checked')
+            $list[0].HowToRun | Should -BeLike 'The Perception API could not be read: *Forbidden*'
+            Get-PlaybookCountText -Shown 1 -Rows $list | Should -BeLike '*could not be checked'
+        }
+        It 'adds the sessions older than the 7 days the MCP server returns, once each' {
+            Mock Get-PerceptionSessionList {
+                [pscustomobject]@{ id = 'S1'; status = 'succeeded'; createdDateTime = [datetime]'2026-11-20T10:00:00Z'; tags = @('playbookId=analyze-article') }
+                [pscustomobject]@{ id = 'S0'; status = 'succeeded'; statusDetail = 'completed'; createdDateTime = [datetime]::new(2026, 11, 10, 9, 30, 0, [DateTimeKind]::Utc); displayName = 'Older'; tags = @('playbookId=analyze-article', 'method:Manual') }
+            }
+            $d = Get-PlaybookData -Days 30
+            @($d.Sessions | Sort-Object SessionId).SessionId | Should -Be @('S0', 'S1')
+            @($d.Sessions | Where-Object SessionId -EQ 'S0')[0].Created | Should -BeLike '2026-11-10T09:30:00*'
+            @($d.Playbooks | Where-Object PlaybookKey -EQ 'analyze-article')[0].Sessions | Should -Be 2
+            $d.Note | Should -BeNullOrEmpty
+            Mock Get-PerceptionSessionList { throw 'Forbidden' }
+            $d = Get-PlaybookData -Days 30
+            @($d.Sessions).Count | Should -Be 1
+            $d.Note | Should -BeLike 'Sessions older than 7 days could not be read*'
+            $null = Get-PlaybookData -Days 7
+            Should -Invoke Get-PerceptionSessionList -Times 2 -Exactly
+        }
+        It 'counts the playbooks that can be run from here' {
+            $rows = 'Available', 'Available', 'Portal only' | ForEach-Object { [pscustomobject]@{ RunHere = $_ } }
+            Get-PlaybookCountText -Shown 3 -Rows $rows | Should -Be '3 of 3 playbooks; 2 can be run from here in Run mode, the others in the Defender portal'
+        }
     }
 }
 
@@ -1304,10 +1449,17 @@ Describe 'Run mode' {
         @($rows | Where-Object Playbook -EQ 'Reduce exposures risk')[0].CanRun | Should -BeTrue
         $phish = @($rows | Where-Object Playbook -EQ 'Reduce credential phishing risk')[0]
         $phish.CanRun | Should -BeFalse
-        $phish.WebUrl | Should -Be 'https://security.microsoft.com/perception/playbooks'
-        Test-RunInput -Playbook $phish | Should -BeLike '*cannot be started from the console: The Perception API does not offer it yet: start it in the Defender portal.'
+        $phish.WebUrl | Should -Be 'https://security.microsoft.com/perception/playbooks?playbookId=phishing-resistant-authentication'
+        Test-RunInput -Playbook $phish | Should -BeLike '*cannot be started from the console: The Perception API does not offer it. The Perception MCP server may: select Load playbooks*'
         @($rows | Where-Object Playbook -EQ 'Close identity attack paths used in your environment').Count | Should -Be 1
-        $rows.Count | Should -Be 4
+        @($rows | Where-Object Playbook -EQ 'Hunt for a threat').Count | Should -Be 1
+        @($rows | Where-Object Playbook -EQ 'Remediate incident').Count | Should -Be 1
+        $rows.Count | Should -Be 7
+    }
+    It 'links to the playbook in the portal only by a plain id' {
+        Get-PlaybookLink 'hunt-threat-activity' | Should -Be 'https://security.microsoft.com/perception/playbooks?playbookId=hunt-threat-activity'
+        Get-PlaybookLink 'a&b=c' | Should -Be 'https://security.microsoft.com/perception/playbooks'
+        Get-PlaybookLink '' | Should -Be 'https://security.microsoft.com/perception/playbooks'
     }
     Context 'portal-only playbooks the MCP server starts to list' {
         BeforeEach {
@@ -1320,21 +1472,34 @@ Describe 'Run mode' {
         It 'unlocks a playbook once the MCP server lists it with inputs the console sends' {
             Mock Invoke-McpTool { [pscustomobject]@{ value = @(
                         [pscustomobject]@{ id = $script:Pid1; uniqueName = 'reduce-exposures-risk'; displayName = 'Reduce exposures risk'; description = 'Plan fixes.'; triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ key = 'incident'; displayName = 'Incident'; acceptedInputTypes = @('defenderIncidentId'); required = $true }) }) }
-                        [pscustomobject]@{ id = $script:Pid2; uniqueName = 'phishing-resistant-mfa'; displayName = 'Reduce credential phishing risk'; triggers = @([pscustomobject]@{ inputs = @() }) }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
+                        [pscustomobject]@{ id = $script:Pid2; uniqueName = 'phishing-resistant-authentication'; displayName = 'Reduce credential phishing risk'; description = 'Launch it.'; triggers = @([pscustomobject]@{ inputs = @() }) }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
             $rows = @(Get-RunPlaybooks)
             $r = @($rows | Where-Object Playbook -EQ 'Reduce exposures risk')[0]
             $r.CanRun | Should -BeTrue
             $r.Via | Should -Be 'Mcp'
             $r.Id | Should -Be $script:Pid1
             @($r.Kinds) | Should -Be @('defenderIncidentId')
-            $r.Description | Should -Be 'Plan fixes.'
+            $r.Description | Should -BeLike 'Build a risk reduction plan*'
             Test-RunInput -Playbook $r -Kind 'defenderIncidentId' -Value '42' | Should -BeNullOrEmpty
             $phish = @($rows | Where-Object Playbook -EQ 'Reduce credential phishing risk')[0]
             $phish.CanRun | Should -BeTrue
             $phish.Inputs | Should -Be 'None'
+            $phish.Description | Should -Not -BeLike 'Launch*'
+            $phish.Caution | Should -BeLike '*Emergency access accounts are not excluded automatically*'
             $paths = @($rows | Where-Object Playbook -EQ 'Close identity attack paths used in your environment')[0]
             $paths.CanRun | Should -BeFalse
-            $paths.Reason | Should -BeLike 'The Perception API does not offer it yet*'
+            $paths.Reason | Should -BeLike 'Only the Defender portal offers it so far, so start it there*'
+        }
+        It 'lists a playbook only the MCP server offers, even one it has just added' {
+            Mock Invoke-McpTool { [pscustomobject]@{ value = @(
+                        [pscustomobject]@{ id = $script:Pid1; uniqueName = 'brand-new'; displayName = 'Brand new'; description = 'New.'; triggers = @([pscustomobject]@{ inputs = @() }) }
+                        [pscustomobject]@{ id = $script:Pid2; uniqueName = 'triage-alert'; displayName = 'Triage alert'; triggers = @() }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
+            $rows = @(Get-RunPlaybooks)
+            $new = @($rows | Where-Object UniqueName -EQ 'brand-new')
+            $new.Count | Should -Be 1
+            $new[0].CanRun, $new[0].Via, $new[0].Description | Should -Be @($true, 'Mcp', 'New.')
+            @($rows | Where-Object UniqueName -EQ 'triage-alert').Count | Should -Be 1
+            @($rows | Where-Object UniqueName -EQ 'triage-alert')[0].Via | Should -Be 'Graph'
         }
         It 'keeps it in the portal when it needs an input the console does not send' {
             Mock Invoke-McpTool { [pscustomobject]@{ value = @([pscustomobject]@{ id = $script:Pid1; uniqueName = 'reduce-exposures-risk'; displayName = 'Reduce exposures risk'; triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ key = 'exposures'; displayName = 'Exposure recommendations'; acceptedInputTypes = @('exposuresRiskRequest'); required = $true }) }) }) } } -ParameterFilter { $Name -eq 'list_playbooks' }
