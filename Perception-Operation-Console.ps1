@@ -479,7 +479,7 @@ function Format-GraphError {
 # A Graph call, retried on throttling (429) and transient 5xx with the service's delay. The console's background work has no
 # Graph module session, so it is given the signed-in user's token and calls Graph directly.
 function Invoke-Graph {
-    param([string]$Method = 'GET', [string]$Uri, [object]$Body)
+    param([string]$Method = 'GET', [string]$Uri, [object]$Body, [switch]$Once)
     $call = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject' }
     if ($null -ne $Body) { $call['Body'] = ($Body | ConvertTo-Json -Depth 8); $call['ContentType'] = 'application/json' }
     for ($attempt = 1; ; $attempt++) {
@@ -495,7 +495,7 @@ function Invoke-Graph {
             $resp = $_.Exception.Response
             $code = if ($resp -and $resp.StatusCode) { [int]$resp.StatusCode } else { 0 }
             $detail = "$($_.ErrorDetails.Message)"
-            if ($code -notin 429, 502, 503, 504 -or $attempt -ge 5) {
+            if ($Once -or $code -notin 429, 502, 503, 504 -or $attempt -ge 5) {
                 if ($detail) { throw (Format-GraphError -Summary $_.Exception.Message -Detail ($detail -replace '\r?\n', ' ').Trim()) }
                 throw
             }
@@ -1647,8 +1647,12 @@ function Get-PlaybookData {
         try { foreach ($s in @(Get-OlderSession -Since $since -Known @($sessions.SessionId))) { $sessions.Add((ConvertTo-McpSessionRow $s)) } }
         catch { $note = 'Sessions older than 7 days could not be read: {0}' -f $_.Exception.Message.Split([Environment]::NewLine)[0] }
     }
+    # Perception records no start method for a session started through the MCP server, and the user it names does not show that
+    # a person started it. The console knows the ones a person started from its own Run window.
+    $mine = @(Read-RunList -Days $Days).SessionId
     $names = @{}; foreach ($p in $playbooks) { $names[$p.PlaybookKey] = $p.Playbook }
     foreach ($s in $sessions) {
+        if ($s.StartedHow -eq 'Not recorded' -and $mine -contains $s.SessionId) { $s.StartedHow = 'Manual' }
         if ($s.PlaybookKey -and -not $names[$s.PlaybookKey]) {
             $names[$s.PlaybookKey] = "$(Get-PlaybookTitle $s.PlaybookKey) (not in the playbook catalog)"
             $playbooks.Add((ConvertTo-PlaybookRow -Run ([pscustomobject]@{ Playbook = $names[$s.PlaybookKey]; UniqueName = $s.PlaybookKey; CanRun = $false; WebUrl = Get-PlaybookLink $s.PlaybookKey
@@ -1671,8 +1675,8 @@ function Get-PlaybookData {
 # Run mode. The console changes nothing unless it is started with -AllowRun. Then the Playbooks page can start a session from a
 # playbook through the Perception API in Microsoft Graph, which logs every call with the person who made it. A playbook that the
 # Perception API does not list is started through the Perception MCP server once that server lists it (Update-OfferedPlaybooks).
-# Only playbooks whose inputs are all in RunInputKinds can be started here; those that take web application targets test a live
-# application and are started in the Defender portal.
+# The playbooks that test a live web application are started through that server too, because it describes their inputs
+# (WebInputKinds). A playbook neither service offers can only be started in the Defender portal.
 # ---------------------------------------------------------------------------------------------
 $script:RunInputKinds = [ordered]@{
     defenderIncidentId           = 'Defender incident id'
@@ -1684,7 +1688,21 @@ $script:RunInputKinds = [ordered]@{
     keyword                      = 'Keyword'
 }
 
-# Inputs the console does not send, named as people know them; playbooks that take them are started in the portal.
+# Inputs of the playbooks that test a live web application, sent only through the MCP server.
+$script:WebInputKinds = [ordered]@{
+    target           = 'Web application domain'
+    targetExclusions = 'Exclusions'
+    attackCategory   = 'Security tests'
+    actionApproval   = 'Approval setting'
+}
+$script:WebCaution = 'This tests a live web application, and the agent contacts it as soon as the session starts. Test only an application you own or are authorised to test, on a domain verified in the Defender portal. The agent asks for approval of its test plan there before active testing. To give sign-in details, request headers or code-scanning findings, start it in the portal.'
+
+function Get-RunKindName {
+    param([string]$Kind)
+    if ($script:RunInputKinds.Contains($Kind)) { $script:RunInputKinds[$Kind] } elseif ($script:WebInputKinds.Contains($Kind)) { $script:WebInputKinds[$Kind] } else { $Kind }
+}
+
+# Inputs the Perception API is not sent, named as people know them.
 $script:PortalInputKinds = [ordered]@{
     target = 'a web application target'
     targetExclusions = 'target exclusions'; authentication = 'sign-in details'; customHeader = 'request headers'; attackCategory = 'attack categories'
@@ -1707,7 +1725,7 @@ function ConvertTo-RunPlaybookRow {
     [pscustomobject][ordered]@{
         Playbook    = "$($Definition.displayName)"
         Description = "$($Definition.description)"
-        Inputs      = if ($kinds) { (@($kinds | ForEach-Object { if ($script:RunInputKinds.Contains($_)) { $script:RunInputKinds[$_] } else { $_ } }) -join ', ') } else { 'None' }
+        Inputs      = if ($kinds) { (@($kinds | ForEach-Object { Get-RunKindName $_ }) -join ', ') } else { 'None' }
         CanRun      = -not $blocked
         Reason      = if ($blocked) { 'It takes {0}, which the console does not start sessions with: start it in the Defender portal' -f ((@($blocked | ForEach-Object { if ($script:PortalInputKinds.Contains($_)) { $script:PortalInputKinds[$_] } else { $_ } }) | Select-Object -Unique) -join ' or ') } else { '' }
         Kinds       = $kinds
@@ -1717,7 +1735,7 @@ function ConvertTo-RunPlaybookRow {
         Via         = 'Graph'
         McpInputs   = @()
         Agents      = "$($known.Agents)"
-        Caution     = "$($known.Caution)"
+        Caution     = if ($kinds -contains 'target') { $script:WebCaution } else { "$($known.Caution)" }
     }
 }
 
@@ -1764,19 +1782,22 @@ function Join-PlaybookSources {
                 Kinds = @(); WebUrl = Get-PlaybookLink $_.UniqueName; Id = ''; UniqueName = $_.UniqueName; Via = ''; McpInputs = @(); Agents = $_.Agents; Caution = $_.Caution
             }
         })
-    @($Listed) + @(Update-OfferedPlaybooks -Rows $rows -Offered $Offered)
+    # A listed playbook that tests a web application is started through the MCP server as well.
+    $web = @($Listed | Where-Object { -not $_.CanRun })
+    if (-not $Offered.Asked) { foreach ($w in @($web | Where-Object { $_.Kinds -contains 'target' })) { $w.Reason = 'It takes a web application target, which the console sends through the Perception MCP server: select Load playbooks on the Playbooks page and try again, or start it in the Defender portal' } }
+    @($Listed | Where-Object CanRun) + @(Update-OfferedPlaybooks -Rows ($web + $rows) -Offered $Offered)
 }
 
-# A playbook the Perception API does not list becomes one the console starts as soon as the MCP server lists it, provided the
-# console can send every input it needs; otherwise it stays one to start in the portal.
+# A playbook the console does not start through the Perception API becomes one it starts as soon as the MCP server lists it,
+# provided the console can send every input it needs; otherwise it stays one to start in the portal.
 function Update-OfferedPlaybooks {
     param([object[]]$Rows, [object]$Offered)
-    foreach ($row in $Rows) {
+    foreach ($row in @($Rows | Where-Object { $_ })) {
         $m = @($Offered.Playbooks | Where-Object { "$($_.uniqueName)" -eq $row.UniqueName -or "$($_.displayName)" -eq $row.Playbook }) | Select-Object -First 1
         if (-not $m -or "$($m.id)" -notmatch $script:GuidPattern) { continue }
         $defs = @($m.triggers | ForEach-Object { $_.inputs } | Where-Object { $_ })
-        $known = { param($d) @($d.acceptedInputTypes | Where-Object { $script:RunInputKinds.Contains("$_") }) }
-        $usable = @($defs | Where-Object { (& $known $_).Count -and -not $_.displayNameRequired })
+        $known = { param($d) @($d.acceptedInputTypes | Where-Object { $script:RunInputKinds.Contains("$_") -or $script:WebInputKinds.Contains("$_") }) }
+        $usable = @($defs | Where-Object { (& $known $_).Count })
         $unsent = @($defs | Where-Object { $_.required -and $_ -notin $usable })
         $required = @($defs | Where-Object { $_.required -and @($_.acceptedInputTypes) -notcontains 'azureSubscriptionId' })
         $row.Inputs = if ($defs) { (@($defs | ForEach-Object { "$($_.displayName)" }) -join ', ') } else { 'None' }
@@ -1790,7 +1811,8 @@ function Update-OfferedPlaybooks {
         $row.Via = 'Mcp'
         $row.Id = "$($m.id)"
         $row.Kinds = @($usable | ForEach-Object { & $known $_ } | Select-Object -Unique)
-        $row.McpInputs = @($usable | ForEach-Object { [pscustomobject]@{ Key = "$($_.key)"; Types = @(& $known $_) } })
+        $row.McpInputs = @($usable | ForEach-Object { [pscustomobject]@{ Key = "$($_.key)"; Types = @(& $known $_); NameRequired = [bool]$_.displayNameRequired; Allowed = @($_.allowedValues | Where-Object { $_ }) } })
+        if ($row.Kinds -contains 'target') { $row.Caution = $script:WebCaution }
         if ("$($m.webUrl)" -match '^https://security\.microsoft\.com/') { $row.WebUrl = "$($m.webUrl)" }
     }
     $Rows
@@ -1800,14 +1822,18 @@ function Update-OfferedPlaybooks {
 $script:GuidPattern = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 $script:ManagedIdentityPattern = '^/subscriptions/[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}/resourceGroups/[-\w.()]{1,90}/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[A-Za-z0-9][A-Za-z0-9_-]{2,127}$'
 
+$script:DomainPattern = '^(?=.{4,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})$'
+
+# $Options holds what goes with the value: Name (the title of the chosen item), and for a web application Exclusions, Tests and
+# Authorised.
 function Test-RunInput {
-    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription, [hashtable]$Options = @{})
     if (-not $Playbook) { return 'Choose a playbook.' }
     if (-not $Playbook.CanRun) { return "$($Playbook.Playbook) cannot be started from the console: $($Playbook.Reason)." }
     $v = "$Value".Trim()
     if (-not @($Playbook.Kinds).Count) { return $(if ($v) { "$($Playbook.Playbook) takes no input; leave the value empty." } else { '' }) }
     if (@($Playbook.Kinds) -notcontains $Kind) { return "$($Playbook.Playbook) does not take $Kind." }
-    if (-not $v) { return "Enter the $($script:RunInputKinds[$Kind].ToLowerInvariant())." }
+    if (-not $v) { return "Enter the $((Get-RunKindName $Kind).ToLowerInvariant())." }
     if ($v.Length -gt 400) { return 'The value is longer than 400 characters.' }
     if ($v -match '[\x00-\x1F]') { return 'The value contains a control character.' }
     switch ($Kind) {
@@ -1823,8 +1849,43 @@ function Test-RunInput {
                 if (-not $v.StartsWith("/subscriptions/$sub/", [StringComparison]::OrdinalIgnoreCase)) { return 'The managed identity is not in the chosen subscription.' }
             }
         }
+        'target' { return (Test-WebRunInput -Playbook $Playbook -Domain $v -Options $Options) }
     }
+    $def = @($Playbook.McpInputs | Where-Object { @($_.Types) -contains $Kind }) | Select-Object -First 1
+    if ($def.NameRequired -and -not "$($Options.Name)".Trim()) { return 'Choose the item from the list: this playbook also needs its title.' }
     ''
+}
+
+# Why a web application test cannot be started, or an empty string. Perception itself refuses a domain that is not verified.
+function Test-WebRunInput {
+    param([object]$Playbook, [string]$Domain, [hashtable]$Options)
+    if ($Domain -notmatch $script:DomainPattern) { return 'Give the domain only, such as shop.contoso.com, without https:// or a path.' }
+    foreach ($e in @($Options.Exclusions | Where-Object { $_ })) {
+        if ($e.Length -gt 400 -or $e -match '[\s\x00-\x1F]') { return "An exclusion is one path or subdomain on each line, without spaces: $($e.Substring(0, [Math]::Min(60, $e.Length)))" }
+        if ($e -match '^/.') { continue }
+        $part = $e -split '/', 2
+        if ($part[0] -notmatch $script:DomainPattern) { return "An exclusion is a path that starts with /, or a subdomain: $e" }
+        if ($part[0] -eq $Domain) { if ($part.Count -lt 2 -or -not $part[1]) { return 'An exclusion covers the whole domain, so nothing would be tested.' } }
+        elseif (-not $part[0].EndsWith(".$Domain", [StringComparison]::OrdinalIgnoreCase)) { return "An exclusion is not part of ${Domain}: $e" }
+    }
+    $allowed = @($Playbook.McpInputs | Where-Object { @($_.Types) -contains 'attackCategory' } | ForEach-Object { $_.Allowed } | Where-Object { $_ } | ForEach-Object { "$($_.value)" })
+    if ($allowed) {
+        if (-not @($Options.Tests).Count) { return 'Choose at least one security test.' }
+        if (@($Options.Tests | Where-Object { $_ -notin $allowed }).Count) { return 'A chosen security test is not one the playbook offers.' }
+    }
+    if (-not $Options.Authorised) { return 'Confirm that you are authorised to test this application.' }
+    ''
+}
+
+# What a web application test covers, for the confirmation and the list of runs.
+function Get-WebRunLines {
+    param([object]$Playbook, [hashtable]$Options)
+    if (@($Playbook.Kinds) -contains 'targetExclusions') { "Exclusions: $(if (@($Options.Exclusions).Count) { @($Options.Exclusions) -join ', ' } else { 'none' })" }
+    if (@($Playbook.Kinds) -contains 'attackCategory') {
+        $all = @(@($Playbook.McpInputs | Where-Object { @($_.Types) -contains 'attackCategory' })[0].Allowed).Count
+        "Security tests: $(if (@($Options.Tests).Count -eq $all) { 'all' } else { @($Options.Tests) -join ', ' })"
+    }
+    if (@($Playbook.Kinds) -contains 'actionApproval') { 'Approval: required for the test plan and for risky actions' }
 }
 
 # A managed identity goes with the subscription it is in, as the Defender portal sends them, when the playbook takes both.
@@ -1897,36 +1958,56 @@ function Get-RunInputChoices {
 }
 
 # The start_session arguments for a playbook started through the MCP server: each input goes under the key the playbook names.
+# A test of a web application always asks for approval: starting it in autonomous mode is left to the Defender portal.
 function New-McpStartArguments {
-    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription, [hashtable]$Options = @{})
     $inputs = [Collections.Generic.List[object]]::new()
     $sent = $false
     foreach ($def in @($Playbook.McpInputs)) {
-        if (-not $sent -and $Kind -and @($def.Types) -contains $Kind) { $inputs.Add(@{ key = $def.Key; type = $Kind; values = @("$Value".Trim()) }); $sent = $true }
+        if (-not $sent -and $Kind -and @($def.Types) -contains $Kind) {
+            $in = @{ key = $def.Key; type = $Kind; values = @("$Value".Trim()) }
+            if ($def.NameRequired) { $in['displayName'] = "$($Options.Name)".Trim() }
+            $inputs.Add($in); $sent = $true
+        }
+        elseif (@($def.Types) -contains 'targetExclusions') { if (@($Options.Exclusions).Count) { $inputs.Add(@{ key = $def.Key; type = 'targetExclusions'; values = @($Options.Exclusions) }) } }
+        elseif (@($def.Types) -contains 'attackCategory') { if (@($Options.Tests).Count -lt @($def.Allowed).Count) { $inputs.Add(@{ key = $def.Key; type = 'attackCategory'; values = @($Options.Tests) }) } }
+        elseif (@($def.Types) -contains 'actionApproval') { $inputs.Add(@{ key = $def.Key; type = 'actionApproval'; values = @('required') }) }
         elseif (@($def.Types) -contains 'azureSubscriptionId' -and "$Subscription".Trim()) { $inputs.Add(@{ key = $def.Key; type = 'azureSubscriptionId'; values = @("$Subscription".Trim()) }) }
     }
     @{ playbookId = "$($Playbook.Id)"; inputs = $inputs.ToArray(); method = 'manual' }
 }
 
+# A start that failed or timed out can still have created a session, so the console never says that none was started.
+$script:UnconfirmedStart = 'Perception did not confirm the start'
+function Get-UnconfirmedStartText {
+    param([string]$Why)
+    '{0}: {1} A session may have been created all the same, and it would be billed. Check Sessions in the Defender portal first. To start again after that, close this window and open Run playbook again.' -f $script:UnconfirmedStart, ($Why.Trim().TrimEnd('.') + '.')
+}
+
 # Start a session through the MCP server. It is called once and never retried: a second call after a timeout can start a second
 # session. It needs the MCP sign-in the console already holds, so it never opens one.
 function Start-McpPlaybookSession {
-    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription, [hashtable]$Options = @{})
     if ($Playbook.Via -ne 'Mcp' -or "$($Playbook.Id)" -notmatch $script:GuidPattern) { throw "$($Playbook.Playbook) is not started through the Perception MCP server." }
     if (-not $script:McpAccessToken) { throw 'The sign-in to the Perception MCP server has expired. Sign in to it again, reopen Run playbook and start the session.' }
     Connect-PerceptionMcp
-    $arguments = New-McpStartArguments -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
-    ConvertFrom-McpToolResult -Name 'start_session' -Result (Invoke-McpRequest -Method 'tools/call' -Params @{ name = 'start_session'; arguments = $arguments })
+    $arguments = New-McpStartArguments -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription -Options $Options
+    try { ConvertFrom-McpToolResult -Name 'start_session' -Result (Invoke-McpRequest -Method 'tools/call' -Params @{ name = 'start_session'; arguments = $arguments }) }
+    catch { throw (Get-UnconfirmedStartText $_.Exception.Message) }
 }
 
 # Start a session as the signed-in user. Perception starts it in the background; the session records the user as its initiator.
+# The request is sent once, whichever service takes it.
 function Start-PerceptionSession {
-    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription)
-    $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
+    param([object]$Playbook, [string]$Kind, [string]$Value, [string]$Subscription, [hashtable]$Options = @{})
+    $problem = Test-RunInput -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription -Options $Options
     if ($problem) { throw $problem }
-    $created = if ($Playbook.Via -eq 'Mcp') { Start-McpPlaybookSession -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription }
-    else { Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body (New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription) }
-    if (-not "$($created.id)") { throw "Perception did not return a session id. Check Sessions before starting it again, so it is not started twice." }
+    if ($Playbook.Via -eq 'Mcp') { $created = Start-McpPlaybookSession -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription -Options $Options }
+    else {
+        $body = New-RunSessionBody -Playbook $Playbook -Kind $Kind -Value $Value -Subscription $Subscription
+        try { $created = Invoke-Graph -Method 'POST' -Uri "$script:GraphBeta/security/agenticSecurity/sessions" -Body $body -Once } catch { throw (Get-UnconfirmedStartText $_.Exception.Message) }
+    }
+    if (-not "$($created.id)") { throw (Get-UnconfirmedStartText 'It returned no session id') }
     [pscustomobject]@{
         SessionId = "$($created.id)"
         Status    = (@("$($created.status)", "$($created.statusDetail)") | Where-Object { $_ }) -join ', '
@@ -1958,8 +2039,9 @@ function Get-StopResultText {
 
 # ---------------------------------------------------------------------------------------------
 # Runs started from this console: each one's status is read every 30 seconds until it finishes, and a Windows notification
-# says so. runs.json in the console's data folder holds them per tenant for seven days, so a run still going when the console
-# closes is picked up when it opens again. It holds ids, the playbook, the input shown at the start, and status; no output.
+# says so. runs.json in the console's data folder holds them per tenant for 30 days: the Runs window shows the last seven, a run
+# still going when the console closes is picked up when it opens again, and the Playbooks page counts them as started by a
+# person. It holds ids, the playbook, the input shown at the start, and status; no output.
 # ---------------------------------------------------------------------------------------------
 $script:RunFinished = @('succeeded', 'failed', 'skipped', 'cancelled', 'canceled')
 
@@ -1991,7 +2073,7 @@ function ConvertTo-RunRecord {
     }
 }
 
-# Writes this tenant's runs and keeps every other tenant's.
+# Writes this tenant's runs, and keeps its earlier ones for 30 days and every other tenant's.
 function Save-RunList {
     param([object[]]$Runs, [string]$TenantId)
     $path = Get-RunListPath
@@ -1999,8 +2081,10 @@ function Save-RunList {
     if (Test-Path -LiteralPath $path) {
         try { $others = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json | Where-Object { "$($_.TenantId)" -ne $TenantId } | ForEach-Object { ConvertTo-RunRecord $_ }) } catch { Write-Verbose $_.Exception.Message }
     }
+    $current = @($Runs | Where-Object { $_ } | Select-Object -First 50)
+    $earlier = @(Read-RunList -TenantId $TenantId -Days 30 | Where-Object { $_.SessionId -notin $current.SessionId } | Select-Object -First 200)
     $null = New-Item -ItemType Directory -Force -Path $script:DataRoot
-    $rows = @($others) + @($Runs | Where-Object { $_ } | Select-Object -First 50)
+    $rows = @($others) + $current + $earlier
     ConvertTo-Json -InputObject @($rows) -Depth 3 | Set-Content -LiteralPath $path -Encoding utf8
 }
 
@@ -3705,14 +3789,15 @@ STYLES
   <DockPanel Margin="20,16">
     <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
       <TextBlock Text="Run a playbook" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
-      <TextBlock Foreground="{DynamicResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that take web application targets are started in the Defender portal. Azure subscriptions and managed identities are read from Azure Resource Manager after a browser sign-in."/>
+      <TextBlock Foreground="{DynamicResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" Text="Starts a Perception session as you, through the Perception API in Microsoft Graph, which logs the call with your account. The session is billed like any other and needs run access to every agent in the playbook. Playbooks that API does not start go through the Perception MCP server, and those neither service offers are started in the Defender portal. Azure subscriptions and managed identities are read from Azure Resource Manager after a browser sign-in."/>
     </StackPanel>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
       <Button x:Name="RunPortal" Content="Open in Defender" Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Opens Perception in the Defender portal, where this playbook can be started"/>
       <Button x:Name="RunStart" Content="Start session" Style="{StaticResource BtnAccent}" IsEnabled="False"/>
       <Button x:Name="RunClose" Content="Close" Style="{StaticResource Btn}" Margin="0"/>
     </StackPanel>
-    <StackPanel>
+    <TextBlock x:Name="RunNote" DockPanel.Dock="Bottom" Foreground="{DynamicResource Caution}" TextWrapping="Wrap" Margin="0,12,0,0"/>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel>
       <TextBlock Text="Playbook" FontWeight="SemiBold" Foreground="{DynamicResource Label}" Margin="0,0,0,4"/>
       <ComboBox x:Name="RunPlaybook" DisplayMemberPath="Label" Height="30"/>
       <TextBlock x:Name="RunDescription" Foreground="{DynamicResource Soft}" TextWrapping="Wrap" Margin="0,6,0,12"/>
@@ -3726,8 +3811,16 @@ STYLES
       <TextBlock x:Name="RunValueLabel" Text="Id" FontWeight="SemiBold" Foreground="{DynamicResource Label}" Margin="0,10,0,4"/>
       <TextBox x:Name="RunValue" Height="30" ToolTip="The incident id, alert id, article id or keyword the session works on"/>
       <TextBlock x:Name="RunPickNote" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
-      <TextBlock x:Name="RunNote" Foreground="{DynamicResource Caution}" TextWrapping="Wrap" Margin="0,12,0,0"/>
-    </StackPanel>
+      <StackPanel x:Name="RunWebPanel" Visibility="Collapsed">
+        <StackPanel x:Name="RunScopePanel">
+          <TextBlock Text="Exclusions (optional)" FontWeight="SemiBold" Foreground="{DynamicResource Label}" Margin="0,4,0,4"/>
+          <TextBox x:Name="RunExclusions" Height="64" AcceptsReturn="True" VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" ToolTip="Paths, such as /admin, or subdomains the test must leave out, one on each line. They steer the test and are not an access control."/>
+          <TextBlock Text="Security tests" FontWeight="SemiBold" Foreground="{DynamicResource Label}" Margin="0,10,0,4"/>
+          <WrapPanel x:Name="RunTests"/>
+        </StackPanel>
+        <CheckBox x:Name="RunAuthorised" Margin="0,10,0,0" Content="I own this application or am authorised to test it now"/>
+      </StackPanel>
+    </StackPanel></ScrollViewer>
   </DockPanel>
 </Window>
 '@
@@ -4668,7 +4761,7 @@ function Show-RunChoices {
 function Get-RunChoiceKey {
     param([hashtable]$Window)
     $k = $Window.RunKind.SelectedItem
-    if (-not $k -or $k.Kind -eq 'keyword') { return '' }
+    if (-not $k -or $k.Kind -in 'keyword', 'target') { return '' }
     if ($k.Kind -ne 'azureIdentityId') { return $k.Kind }
     $sub = $Window.RunSubscription.SelectedItem
     if ($sub) { "azureIdentityId|$($sub.Value)" } else { '' }
@@ -4680,8 +4773,39 @@ function Get-RunInputState {
     $p = $Window.RunPlaybook.SelectedItem
     $sub = if ($Window.RunSubscription.Visibility -eq 'Visible' -and $Window.RunSubscription.SelectedItem) { "$($Window.RunSubscription.SelectedItem.Value)" } else { '' }
     $k = if ($Window.RunKind.Visibility -eq 'Visible' -and $Window.RunKind.SelectedItem) { $Window.RunKind.SelectedItem.Kind } else { '' }
-    if (-not $k -and $p -and @($p.Kinds) -contains 'azureSubscriptionId') { return @{ Kind = 'azureSubscriptionId'; Value = $sub; Subscription = $sub } }
-    @{ Kind = $k; Value = "$($Window.RunValue.Text)".Trim(); Subscription = $sub }
+    if (-not $k -and $p -and @($p.Kinds) -contains 'azureSubscriptionId') { return @{ Kind = 'azureSubscriptionId'; Value = $sub; Subscription = $sub; Options = @{} } }
+    $value = "$($Window.RunValue.Text)".Trim()
+    $options = @{}
+    if ($k -eq 'target') {
+        $options['Exclusions'] = @("$($Window.RunExclusions.Text)" -split '\r?\n' | ForEach-Object Trim | Where-Object { $_ })
+        $options['Tests'] = @($Window.RunTests.Children | Where-Object IsChecked | ForEach-Object { "$($_.Tag)" })
+        $options['Authorised'] = [bool]$Window.RunAuthorised.IsChecked
+    } elseif ($k) {
+        # The title of the item with this id, for a playbook that needs it; the list shows it with its date in brackets.
+        $key = Get-RunChoiceKey $Window
+        $item = if ($key -and $Window.Choices.ContainsKey($key)) { $Window.Choices[$key].Choices | Where-Object Value -EQ $value | Select-Object -First 1 }
+        if ($item) { $options['Name'] = "$($item.Label)" -replace '\s*\([^()]*\)$', '' }
+    }
+    @{ Kind = $k; Value = $value; Subscription = $sub; Options = $options }
+}
+
+# The fields of a web application test, with a box for each security test the playbook offers, all chosen as in the portal.
+function Show-RunWebFields {
+    param([hashtable]$Window, [object]$Playbook)
+    $web = $Playbook.CanRun -and @($Playbook.Kinds) -contains 'target'
+    $Window.RunWebPanel.Visibility = if ($web) { 'Visible' } else { 'Collapsed' }
+    $Window.RunExclusions.Text = ''
+    $Window.RunAuthorised.IsChecked = $false
+    $Window.RunTests.Children.Clear()
+    if (-not $web) { return }
+    $def = @($Playbook.McpInputs | Where-Object { @($_.Types) -contains 'attackCategory' }) | Select-Object -First 1
+    $Window.RunScopePanel.Visibility = if ($def) { 'Visible' } else { 'Collapsed' }
+    foreach ($a in @($def.Allowed | Where-Object { $_ })) {
+        $words = "$($a.value)" -replace '-', ' '
+        $box = New-Object Windows.Controls.CheckBox -Property @{ Content = $words.Substring(0, 1).ToUpperInvariant() + $words.Substring(1); Tag = "$($a.value)"; IsChecked = $true; ToolTip = "$($a.description)"; Width = 160; Margin = '0,0,0,6' }
+        $box.Add_Click($Window.Check)
+        [void]$Window.RunTests.Children.Add($box)
+    }
 }
 
 # Recent items, or Azure subscriptions and managed identities, read once per window in the background; shown when they are the
@@ -4746,12 +4870,15 @@ function Show-RunWindow {
     $check = {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
+        # After a start that was not confirmed, nothing more is started from this window.
+        if ($x['Unconfirmed']) { $x.RunStart.IsEnabled = $false; $x.RunNote.Text = $x['Unconfirmed']; return }
         $p = $x.RunPlaybook.SelectedItem
         $in = Get-RunInputState $x
-        $problem = Test-RunInput -Playbook $p -Kind $in.Kind -Value $in.Value -Subscription $in.Subscription
+        $problem = Test-RunInput -Playbook $p -Kind $in.Kind -Value $in.Value -Subscription $in.Subscription -Options $in.Options
         $x.RunStart.IsEnabled = -not $problem
         $x.RunNote.Text = $problem
     }
+    $d['Check'] = $check
     $d.RunPlaybook.Add_SelectionChanged({
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
@@ -4759,9 +4886,9 @@ function Show-RunWindow {
         if (-not $p) { return }
         $x.RunDescription.Text = ("$($p.Description)".Trim() + $(if (-not $p.CanRun -and $p.Inputs -and $p.Inputs -ne 'None') { " Input in the portal: $($p.Inputs)." }) + $(if ($p.Caution) { " $($p.Caution)" })).Trim()
         # The subscription has a picker of its own; the other inputs are chosen under Input type.
-        $kinds = @($p.Kinds | Where-Object { $script:RunInputKinds.Contains($_) -and $_ -ne 'azureSubscriptionId' })
-        $x.RunKind.ItemsSource = @($kinds | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = $script:RunInputKinds[$_] } })
-        foreach ($kind in @($kinds | Where-Object { $_ -notin 'keyword', 'azureIdentityId' })) { Start-RunChoiceLoad -Window $x -Kind $kind }
+        $kinds = @($p.Kinds | Where-Object { ($script:RunInputKinds.Contains($_) -and $_ -ne 'azureSubscriptionId') -or $_ -eq 'target' })
+        $x.RunKind.ItemsSource = @($kinds | ForEach-Object { [pscustomobject]@{ Kind = $_; Name = Get-RunKindName $_ } })
+        foreach ($kind in @($kinds | Where-Object { $_ -notin 'keyword', 'azureIdentityId', 'target' })) { Start-RunChoiceLoad -Window $x -Kind $kind }
         # A value typed for the previous playbook never carries over, and a playbook with no input shows no input fields.
         $x.RunValue.Text = ''
         $azure = $p.CanRun -and @($p.Kinds) -contains 'azureSubscriptionId'
@@ -4770,6 +4897,9 @@ function Show-RunWindow {
         foreach ($c in $x.RunKindLabel, $x.RunKind, $x.RunValueLabel, $x.RunValue) { $c.Visibility = if ($takes) { 'Visible' } else { 'Collapsed' } }
         foreach ($c in $x.RunSubscriptionLabel, $x.RunSubscription) { $c.Visibility = if ($azure) { 'Visible' } else { 'Collapsed' } }
         if (-not $takes) { foreach ($c in $x.RunPickLabel, $x.RunSearch, $x.RunPick) { $c.Visibility = 'Collapsed' } }
+        Show-RunWebFields -Window $x -Playbook $p
+        $x.RunValueLabel.Text = if ($kinds -contains 'target') { 'Domain, without https:// or a path' } else { 'Id' }
+        $x.RunPortal.Content = if ($p.CanRun) { 'Open in Defender' } else { 'Start in Defender' }
         $x.RunKind.SelectedIndex = 0
         $x.RunKind.IsEnabled = $x.RunValue.IsEnabled = $takes
         if ($azure) { Start-RunAzureLoad $x }
@@ -4785,8 +4915,8 @@ function Show-RunWindow {
         $x.RunPickNote.Text = ''
         $x.RunPick.IsEnabled = $x.RunSearch.IsEnabled = $false
         $x.RunSearch.Text = ''
-        $x.RunPick.Visibility = $x.RunPickLabel.Visibility = $x.RunSearch.Visibility = if (-not $k -or $k.Kind -eq 'keyword') { 'Collapsed' } else { 'Visible' }
-        if (-not $k -or $k.Kind -eq 'keyword') { return }
+        $x.RunPick.Visibility = $x.RunPickLabel.Visibility = $x.RunSearch.Visibility = if (-not $k -or $k.Kind -in 'keyword', 'target') { 'Collapsed' } else { 'Visible' }
+        if (-not $k -or $k.Kind -in 'keyword', 'target') { return }
         $x.RunPickLabel.Text = if ($k.Kind -eq 'azureIdentityId') { 'Managed identities in this subscription' } else { "Recent items: $($k.Name -replace ' id$', '')s" }
         $key = Get-RunChoiceKey $x
         if (-not $key) { $x.RunPickNote.Text = 'Choose the Azure subscription first.'; return }
@@ -4816,7 +4946,11 @@ function Show-RunWindow {
         if ($x.RunPick.SelectedItem) { $x.RunValue.Text = $x.RunPick.SelectedItem.Value }
     })
     foreach ($c in $d.RunPlaybook, $d.RunKind, $d.RunSubscription) { $c.Add_SelectionChanged($check) }
+    # The confirmation is for one domain, so changing the domain clears it.
+    $d.RunValue.Add_TextChanged({ param($s) [Windows.Window]::GetWindow($s).Tag.RunAuthorised.IsChecked = $false })
     $d.RunValue.Add_TextChanged($check)
+    $d.RunExclusions.Add_TextChanged($check)
+    $d.RunAuthorised.Add_Click($check)
     $d.RunPortal.Add_Click({ param($s) $p = [Windows.Window]::GetWindow($s).Tag.RunPlaybook.SelectedItem; if ($p) { Open-Url $p.WebUrl } })
     $d.RunClose.Add_Click({ param($s) [Windows.Window]::GetWindow($s).Close() })
     $d.RunStart.Add_Click({
@@ -4826,12 +4960,14 @@ function Show-RunWindow {
             $p = $x.RunPlaybook.SelectedItem
             $in = Get-RunInputState $x
             $kind = $in.Kind; $value = $in.Value; $sub = $in.Subscription
-            $problem = Test-RunInput -Playbook $p -Kind $kind -Value $value -Subscription $sub
+            $options = $in.Options
+            $problem = Test-RunInput -Playbook $p -Kind $kind -Value $value -Subscription $sub -Options $options
             if ($problem) { $x.RunNote.Text = $problem; return }
             $lines = @()
             if ($sub) { $lines += "Azure subscription: $($x.RunSubscription.SelectedItem.Label)" }
             if ($kind -eq 'azureIdentityId') { $lines += "Managed identity: $(if ($x.RunPick.SelectedItem -and $x.RunPick.SelectedItem.Value -eq $value) { $x.RunPick.SelectedItem.Label } else { $value })" }
-            elseif ($kind -and $kind -ne 'azureSubscriptionId') { $lines += "$($script:RunInputKinds[$kind]): $value" }
+            elseif ($kind -and $kind -ne 'azureSubscriptionId') { $lines += "$(Get-RunKindName $kind): $value" }
+            if ($kind -eq 'target') { $lines += @(Get-WebRunLines -Playbook $p -Options $options) }
             $what = if ($lines) { $lines -join "`n" } else { 'No input' }
             $via = if ($p.Via -eq 'Mcp') { "`nStarted through: the Perception MCP server" } else { '' }
             $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what$via`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone.$(if ($p.Caution) { "`n`n$($p.Caution)" })"
@@ -4840,8 +4976,9 @@ function Show-RunWindow {
             $x['RunWhat'] = ($what -replace "`n", '; ')
             $x.RunNote.Text = 'Starting the session...'
             Write-ConsoleLog "Run: starting a session from playbook $($p.UniqueName)"
-            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub } -Context $x -OnDone {
+            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub; Options = $options } -Context $x -OnDone {
                 param($out, $err, $x)
+                if ("$err" -like "*$script:UnconfirmedStart*") { $x['Unconfirmed'] = "$err"; $x.RunNote.Text = "$err"; Write-ConsoleLog "Run: not confirmed: $err"; return }
                 if ($err) { $x.RunNote.Text = "The session was not started: $err"; $x.RunStart.IsEnabled = $true; Write-ConsoleLog "Run: refused: $err"; return }
                 $r = @($out)[0]
                 Write-ConsoleLog "Run: started session $($r.SessionId) ($($r.Status))"

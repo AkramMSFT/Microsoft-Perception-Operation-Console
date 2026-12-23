@@ -1238,6 +1238,7 @@ Describe 'Playbooks' {
     Context 'the list from every source' {
         BeforeEach {
             Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
+            Mock Read-RunList { }
             $script:PageSessions = @($s1, ([pscustomobject]@{ id = 'old'; createdAt = '2020-01-01T00:00:00Z'; tags = @() }))
             Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = $script:PageSessions } } }
             Mock Get-GraphAll { [pscustomobject]@{ id = 'g1'; uniqueName = 'analyze-article'; displayName = 'Extract threat intelligence'; acceptedInputTypes = @('defenderThreatIntelligenceId') }
@@ -1266,6 +1267,18 @@ Describe 'Playbooks' {
             @($list | Where-Object PlaybookKey -EQ 'remediate-ai-driven-attack')[0].HowToRun | Should -BeLike '*does not list it in every tenant yet*'
             @($list | Group-Object PlaybookKey | Where-Object Count -GT 1).Count | Should -Be 0
             $list[0].RunHere | Should -Be 'Available'
+        }
+        It 'counts a session with no start method as manual only when the console started it' {
+            Mock Read-RunList { [pscustomobject]@{ SessionId = 's-mine' } }
+            $user = [pscustomobject]@{ user = [pscustomobject]@{ id = 'u1' } }
+            $script:PageSessions = @(
+                [pscustomobject]@{ id = 'S-MINE'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=analyze-article'); initiatedBy = $user }
+                [pscustomobject]@{ id = 'S-OTHER'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=analyze-article'); initiatedBy = $user })
+            $d = Get-PlaybookData -Days 7
+            @($d.Sessions).StartedHow | Should -Be @('Manual', 'Not recorded')
+            $p = @($d.Playbooks | Where-Object PlaybookKey -EQ 'analyze-article')[0]
+            $p.Sessions, $p.Manual, $p.NotRecorded, $p.Automated | Should -Be @(2, 1, 1, 0)
+            Should -Invoke Read-RunList -Times 1 -Exactly -ParameterFilter { $Days -eq 7 }
         }
         It 'names the sessions of a playbook only the portal offers' {
             $script:PageSessions = @([pscustomobject]@{ id = 'S8'; createdAt = '2026-11-27T10:00:00Z'; tags = @('playbookId=hunt-threat-activity', 'method:Manual') })
@@ -1531,6 +1544,137 @@ Describe 'Run mode' {
             }
             Should -Invoke Invoke-Graph -Times 0
         }
+        It 'starts a playbook whose item needs a title only with that title' {
+            $p = [pscustomobject]@{ Playbook = 'Hunt for a threat'; CanRun = $true; Via = 'Mcp'; Id = $script:Pid1; Kinds = @('defenderThreatIntelligenceId'); McpInputs = @([pscustomobject]@{ Key = 'article'; Types = @('defenderThreatIntelligenceId'); NameRequired = $true; Allowed = @() }) }
+            Test-RunInput -Playbook $p -Kind 'defenderThreatIntelligenceId' -Value 'article-1' | Should -BeLike 'Choose the item from the list*'
+            Test-RunInput -Playbook $p -Kind 'defenderThreatIntelligenceId' -Value 'article-1' -Options @{ Name = 'A threat' } | Should -BeNullOrEmpty
+            $in = (New-McpStartArguments -Playbook $p -Kind 'defenderThreatIntelligenceId' -Value 'article-1' -Options @{ Name = 'A threat' }).inputs
+            $in.Count | Should -Be 1
+            $in[0].displayName, $in[0].values[0] | Should -Be @('A threat', 'article-1')
+        }
+        It 'never says that nothing was started when Perception did not confirm the start' {
+            $p = [pscustomobject]@{ Playbook = 'Weekly brief'; CanRun = $true; Via = 'Mcp'; Id = $script:Pid1; Kinds = @(); McpInputs = @() }
+            Mock Connect-PerceptionMcp { }
+            Mock Invoke-McpRequest { throw 'The operation has timed out.' }
+            { Start-PerceptionSession -Playbook $p } | Should -Throw 'Perception did not confirm the start: The operation has timed out. A session may have been created*Check Sessions*'
+            Should -Invoke Invoke-McpRequest -Times 1 -Exactly
+            Mock Invoke-McpRequest { [pscustomobject]@{ structuredContent = [pscustomobject]@{ status = 'running' } } }
+            { Start-PerceptionSession -Playbook $p } | Should -Throw 'Perception did not confirm the start: It returned no session id.*'
+        }
+        It 'sends a start through the Perception API once, even when the service is busy' {
+            $p = [pscustomobject]@{ Playbook = 'Weekly brief'; CanRun = $true; Via = 'Graph'; Id = 'p3'; Kinds = @(); McpInputs = @() }
+            $script:AccessToken = 'token'
+            try {
+                Mock Wait-Responsive { }
+                Mock Invoke-RestMethod { throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Gateway timeout', [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::GatewayTimeout)) }
+                { Start-PerceptionSession -Playbook $p } | Should -Throw 'Perception did not confirm the start: Gateway timeout*'
+                Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+                { Invoke-Graph -Uri 'https://graph.microsoft.com/v1.0/x' 3>$null } | Should -Throw
+                Should -Invoke Invoke-RestMethod -Times 6 -Exactly
+            } finally { $script:AccessToken = $null }
+        }
+        Context 'web application tests' {
+            BeforeEach {
+                Mock Get-GraphAll {
+                    [pscustomobject]@{ id = $script:Pid1; uniqueName = 'red-web-pentest'; displayName = 'Run web pen test'; acceptedInputTypes = @('target', 'targetExclusions', 'authentication', 'customHeader', 'attackCategory', 'actionApproval', 'codeAnalysis') }
+                    [pscustomobject]@{ id = $script:Pid2; uniqueName = 'find-fix-web-app-security-risks'; displayName = 'Protect web app'; acceptedInputTypes = @('target') }
+                }
+                $target = [pscustomobject]@{ key = 'target'; displayName = 'Target domain'; acceptedInputTypes = @('target'); required = $true }
+                Mock Invoke-McpTool { [pscustomobject]@{ value = @(
+                            [pscustomobject]@{ id = $script:Pid1; uniqueName = 'red-web-pentest'; displayName = 'Run web pen test'; triggers = @([pscustomobject]@{ inputs = @(
+                                            $target
+                                            [pscustomobject]@{ key = 'target-exclusions'; displayName = 'Exclusions'; acceptedInputTypes = @('targetExclusions'); required = $false }
+                                            [pscustomobject]@{ key = 'attack-category'; displayName = 'Security tests'; acceptedInputTypes = @('attackCategory'); required = $false; allowedValues = @([pscustomobject]@{ value = 'injection'; description = 'Injection.' }, [pscustomobject]@{ value = 'client-side'; description = 'Client side.' }) }
+                                            [pscustomobject]@{ key = 'action-approval'; displayName = 'Autonomous mode'; acceptedInputTypes = @('actionApproval'); required = $false; allowedValues = @([pscustomobject]@{ value = 'required' }, [pscustomobject]@{ value = 'not-required' }) }) }) }
+                            [pscustomobject]@{ id = $script:Pid2; uniqueName = 'find-fix-web-app-security-risks'; displayName = 'Protect web app'; triggers = @([pscustomobject]@{ inputs = @($target) }) }) } }
+                $rows = @(Get-RunPlaybooks)
+                $script:Pen = @($rows | Where-Object UniqueName -EQ 'red-web-pentest')
+                $script:Protect = @($rows | Where-Object UniqueName -EQ 'find-fix-web-app-security-risks')
+                $script:Good = @{ Exclusions = @('/admin', 'internal.shop.contoso.com'); Tests = @('injection', 'client-side'); Authorised = $true }
+            }
+            It 'are started through the MCP server, with a caution, and listed once' {
+                foreach ($p in $script:Pen, $script:Protect) {
+                    $p.Count | Should -Be 1
+                    $p[0].CanRun, $p[0].Via | Should -Be @($true, 'Mcp')
+                    $p[0].Caution | Should -BeLike '*authorised to test*'
+                }
+            }
+            It 'ask for Load playbooks without an MCP sign-in' {
+                $script:McpAccessToken = $null
+                $p = @(Get-RunPlaybooks | Where-Object UniqueName -EQ 'red-web-pentest')
+                $p.Count | Should -Be 1
+                $p[0].CanRun | Should -BeFalse
+                $p[0].Reason | Should -BeLike '*select Load playbooks*'
+            }
+            It 'need a plain domain, exclusions inside it, a test and the confirmation' {
+                $check = { param($Value, $Change = @{}) $o = $script:Good.Clone(); foreach ($k in $Change.Keys) { $o[$k] = $Change[$k] }; Test-RunInput -Playbook $script:Pen[0] -Kind 'target' -Value $Value -Options $o }
+                & $check 'shop.contoso.com' | Should -BeNullOrEmpty
+                foreach ($bad in 'https://shop.contoso.com', 'shop.contoso.com/cart', 'contoso', '10.0.0.10', 'shop contoso.com', '-a.com') { & $check $bad @{ Exclusions = @() } | Should -BeLike 'Give the domain only*' }
+                & $check '' | Should -Be 'Enter the web application domain.'
+                & $check 'shop.contoso.com' @{ Exclusions = @('do not test payments') } | Should -BeLike '*without spaces*'
+                & $check 'shop.contoso.com' @{ Exclusions = @('admin') } | Should -BeLike 'An exclusion is a path*'
+                & $check 'shop.contoso.com' @{ Exclusions = @('www.fabrikam.com') } | Should -BeLike '*not part of shop.contoso.com*'
+                & $check 'shop.contoso.com' @{ Exclusions = @('evilshop.contoso.com') } | Should -BeLike '*not part of*'
+                & $check 'shop.contoso.com' @{ Exclusions = @('shop.contoso.com') } | Should -BeLike '*whole domain*'
+                & $check 'shop.contoso.com' @{ Tests = @() } | Should -BeLike 'Choose at least one*'
+                & $check 'shop.contoso.com' @{ Tests = @('other') } | Should -BeLike '*not one the playbook offers*'
+                & $check 'shop.contoso.com' @{ Authorised = $false } | Should -BeLike 'Confirm that you are authorised*'
+                Test-RunInput -Playbook $script:Protect[0] -Kind 'target' -Value 'shop.contoso.com' | Should -BeLike 'Confirm that you are authorised*'
+            }
+            It 'always ask for approval, and send only what was chosen' {
+                $in = (New-McpStartArguments -Playbook $script:Pen[0] -Kind 'target' -Value 'shop.contoso.com' -Options $script:Good).inputs
+                @($in.key) | Should -Be @('target', 'target-exclusions', 'action-approval')
+                @($in[1].values) | Should -Be @('/admin', 'internal.shop.contoso.com')
+                @($in[2].values) | Should -Be @('required')
+                $in = (New-McpStartArguments -Playbook $script:Pen[0] -Kind 'target' -Value 'shop.contoso.com' -Options @{ Exclusions = @(); Tests = @('client-side'); Authorised = $true }).inputs
+                @($in.key) | Should -Be @('target', 'attack-category', 'action-approval')
+                @($in[1].values) | Should -Be @('client-side')
+                $in = (New-McpStartArguments -Playbook $script:Protect[0] -Kind 'target' -Value 'shop.contoso.com' -Options @{ Authorised = $true }).inputs
+                @($in.key) | Should -Be @('target')
+                Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1') | Should -Not -Match "'not-required'"
+            }
+            It 'say in the confirmation what is tested' {
+                @(Get-WebRunLines -Playbook $script:Pen[0] -Options $script:Good) | Should -Be @('Exclusions: /admin, internal.shop.contoso.com', 'Security tests: all', 'Approval: required for the test plan and for risky actions')
+                @(Get-WebRunLines -Playbook $script:Pen[0] -Options @{ Exclusions = @(); Tests = @('injection') })[0, 1] | Should -Be @('Exclusions: none', 'Security tests: injection')
+                @(Get-WebRunLines -Playbook $script:Protect[0] -Options @{}).Count | Should -Be 0
+            }
+            It 'have their own fields in the window, and lock it after a start that was not confirmed' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+                Add-Type -AssemblyName PresentationFramework
+                Initialize-ToneConverter
+                $AllowRun = $true
+                try {
+                    Set-ConsoleTheme 'Light'
+                    $owner = New-Object Windows.Window -Property @{ Width = 10; Height = 10; ShowInTaskbar = $false; ShowActivated = $false; Left = -4000; Top = -4000; WindowStartupLocation = 'Manual' }
+                    $owner.Show()
+                    $script:Ui = @{ Window = $owner }
+                    $script:RunRows = @($script:Pen[0], $script:Protect[0])
+                    Mock Get-ScopeSkipReason { '' }
+                    Mock Write-ConsoleLog { }
+                    Mock Start-ConsoleWork { if ($Command -eq 'Get-RunPlaybooks') { & $OnDone $script:RunRows $null $Context } }
+                    Show-RunWindow -Key 'red-web-pentest'
+                    $w = @($owner.OwnedWindows)[0]; $x = $w.Tag
+                    $x.RunPlaybook.SelectedItem.UniqueName | Should -Be 'red-web-pentest'
+                    "$($x.RunWebPanel.Visibility)", "$($x.RunScopePanel.Visibility)", "$($x.RunPick.Visibility)" | Should -Be @('Visible', 'Visible', 'Collapsed')
+                    $x.RunTests.Children.Count | Should -Be 2
+                    $x.RunValue.Text = 'shop.contoso.com'
+                    $x.RunStart.IsEnabled | Should -BeFalse
+                    $x.RunAuthorised.IsChecked = $true
+                    $x.RunExclusions.Text = "/admin`r`n`r`n /pay "
+                    $x.RunStart.IsEnabled | Should -BeTrue
+                    @((Get-RunInputState $x).Options.Exclusions) | Should -Be @('/admin', '/pay')
+                    $x.RunValue.Text = 'www.contoso.com'
+                    $x.RunAuthorised.IsChecked | Should -BeFalse
+                    $x.RunStart.IsEnabled | Should -BeFalse
+                    $x.RunPlaybook.SelectedItem = $script:Protect[0]
+                    "$($x.RunWebPanel.Visibility)", "$($x.RunScopePanel.Visibility)" | Should -Be @('Visible', 'Collapsed')
+                    $x['Unconfirmed'] = 'Check Sessions first.'
+                    $x.RunValue.Text = 'shop.contoso.com'; $x.RunAuthorised.IsChecked = $true; $x.RunPlaybook.SelectedItem = $script:Pen[0]
+                    $x.RunStart.IsEnabled | Should -BeFalse
+                    $x.RunNote.Text | Should -Be 'Check Sessions first.'
+                    $w.Close()
+                } finally { if ($owner) { $owner.Close() }; $script:Ui = $null }
+            }
+        }
         It 'sends nothing when the MCP sign-in has expired' {
             $script:McpAccessToken = $null
             $p = [pscustomobject]@{ Playbook = 'Reduce credential phishing risk'; CanRun = $true; Via = 'Mcp'; Id = $script:Pid2; Kinds = @(); McpInputs = @() }
@@ -1656,6 +1800,17 @@ Describe 'Runs' {
         $mine[0].StartedUtc | Should -Match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$'
         @(Read-RunList -TenantId 't-b').Count | Should -Be 1
         Get-Content -Raw (Get-RunListPath) | Should -Not -Match 'token'
+    }
+    It 'shows seven days of runs and keeps 30, each once' {
+        $now = (Get-Date).ToUniversalTime()
+        $run = { param($Id, $Age, $Status = 'succeeded') ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $Id; TenantId = 't-a'; Status = $Status; StartedUtc = $now.AddDays(-$Age).ToString('yyyy-MM-ddTHH:mm:ssZ') }) }
+        $s3 = '77777777-2222-3333-4444-555555555555'
+        Save-RunList -Runs @((& $run $script:S1 0 'running'), (& $run $script:S2 9), (& $run $s3 40)) -TenantId 't-a'
+        Save-RunList -Runs @(& $run $script:S1 0) -TenantId 't-a'
+        @(Read-RunList -TenantId 't-a').SessionId | Should -Be @($script:S1)
+        $kept = @(Read-RunList -TenantId 't-a' -Days 400)
+        $kept.SessionId | Should -Be @($script:S1, $script:S2)
+        $kept[0].Status | Should -Be 'succeeded'
     }
     It 'reports a run once, when it finishes' {
         $r = ConvertTo-RunRecord ([pscustomobject]@{ SessionId = $script:S1; TenantId = 't'; Playbook = 'Triage'; Status = 'notStarted' })

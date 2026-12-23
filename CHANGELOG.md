@@ -2,6 +2,20 @@
 
 What changed in the Microsoft Perception Operation Console, newest first. The tool has no version numbers: `main` is always the latest, and each entry is dated.
 
+## 2026-12-24
+
+### New features
+
+- **Run playbook...** starts **Run web pen test** and **Protect web app**, through the Perception MCP server. Enter the verified domain, the paths or subdomains to leave out and the security tests to run, and confirm that you are authorised to test the application. The console always asks for approval of the test plan and of risky actions; sign-in details, request headers, code-scanning findings and autonomous mode stay in the Defender portal.
+- A playbook that the Perception MCP server lists with an input that also needs a title, such as a threat intelligence article, can be started by choosing the item from the list.
+- For a playbook only the Defender portal offers, **Start in Defender** opens that playbook there.
+
+### Bug fixes
+
+- When Perception did not confirm a start, the console said that no session was started and let you start it again. A session can have been created and billed all the same, so the console now says to check Sessions in the Defender portal first, and starts nothing more from that window.
+- A start that failed because the Perception API was busy or did not answer was sent again, up to five times, and could create more than one session. It is now sent once.
+- A session started from the console through the Perception MCP server was counted as **Not recorded** on the Playbooks and Sessions pages, because Perception does not record how it was started. It is now **Manual**. For this the console keeps its list of runs for 30 days instead of seven; the Runs window still shows the last seven.
+
 ## 2026-12-23
 
 ### New features
