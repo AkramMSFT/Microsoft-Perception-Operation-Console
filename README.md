@@ -80,7 +80,18 @@ pwsh -File .\Perception-Operation-Console.ps1 -Session <session id> -TenantId <t
 
 Packs are written under `%LOCALAPPDATA%\Perception-Operation-Console\packs` unless `-OutDir` is given. A pack holds tenant data: keep it where your evidence handling rules allow.
 
-Once a day the tool asks GitHub whether a newer copy exists and prints a notice when one does. It sends nothing about the tenant. `PERCEPTION_AUDIT_NO_UPDATE_CHECK=1` turns the check off.
+### Updates
+
+The tool asks GitHub at most every four hours whether a newer version exists. It sends nothing about the tenant. The console shows a bar under its header when there is one; the command line prints a notice.
+
+- **See what's new** in the bar, or the **Updates** button beside **Refresh**, downloads the latest version, lists what changed, and offers **Update and restart**. The console closes, replaces its files and opens again with the same parameters and sign-in.
+- **Install updates automatically when the console starts**, in the same window, is off until you choose it.
+- Only a version whose checks on GitHub passed is installed, and every file must match the id its commit gives it. This shows that the download is what the repository holds; it does not replace trust in the repository.
+- The files an update replaces, including any you edited, are kept in `%LOCALAPPDATA%\Perception-Operation-Console\previous-version`. Files the tool does not ship, such as your rate card, stay.
+- An update waits until the other consoles opened from the same folder are closed. A git checkout is not updated: use `git pull`. Collections and scheduled runs never update.
+- `PERCEPTION_AUDIT_NO_UPDATE_CHECK=1` turns off the check and automatic updates.
+
+A copy from before 24 December 2026 cannot update itself: download the ZIP once more.
 
 ## Permissions
 
@@ -100,7 +111,7 @@ This sign-in, and the Azure sign-in for Run mode, is asked for once. It is then 
 
 Each Graph permission needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
 
-The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender.
+The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender. **Changes made by agents** also works without them: Entra changes, including Conditional Access and PIM, are then read from the Entra audit log in Microsoft Graph with `AuditLog.Read.All`, and Intune changes are not included.
 
 ## Run mode
 
@@ -200,7 +211,7 @@ The pack measures what drives it:
 | Graph `POST /v1.0/security/runHuntingQuery` | The queries in `queries/`, always with a 30-day timespan so lookups see the whole retention; each query's `window` sets the period of its results |
 | Graph beta `/security/agenticSecurity/sessions` | Sessions, inputs, agent runs, outputs and their content. Without a date filter the API returns only sessions updated in the last 7 days, so the period is read in windows of at most 7 days by creation date |
 | Graph beta `/servicePrincipals`, `/users` | Agent identities, agent users, owners, sponsors |
-| Graph beta `/auditLogs/signIns`, v1.0 `/auditLogs/directoryAudits` | Sign-ins and changes for each agent |
+| Graph beta `/auditLogs/signIns`, v1.0 `/auditLogs/directoryAudits` | Sign-ins, changes to each agent, and changes made by each agent when the workspace has no audit tables |
 | Graph `POST /v1.0/security/auditLog/queries` | Agent setup, trigger and role records, and optionally tool runs, up to 180 days |
 | Perception MCP server `https://perception.microsoft.com/mcp` | The session transcript (`list_agent_runs`, `get_agent_run_messages`) and summary (`get_session_summary`); read tools only |
 | GitHub `api.github.com` | Whether this copy is the latest, at most once a day |

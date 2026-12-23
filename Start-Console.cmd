@@ -16,5 +16,5 @@ if errorlevel 1 (
 )
 set "PAC_FOLDER=%~dp0"
 pwsh -NoProfile -Command "Get-ChildItem -LiteralPath $env:PAC_FOLDER -Recurse -File | Unblock-File"
-pwsh -NoProfile -STA -File "%~dp0Perception-Operation-Console.ps1" -Gui %*
-if errorlevel 1 pause
+rem One line: an update can replace this file while the console is open, and cmd reads the next line from the new one.
+pwsh -NoProfile -STA -File "%~dp0Perception-Operation-Console.ps1" -Gui %* & if errorlevel 1 (pause & exit /b 1) else exit /b 0

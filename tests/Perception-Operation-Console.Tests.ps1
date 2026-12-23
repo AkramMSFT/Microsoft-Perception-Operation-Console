@@ -490,7 +490,7 @@ Describe 'Console data' {
 
 Describe 'Console windows' {
     It 'defines well-formed windows once the styles are in' {
-        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml, $script:TenantXaml, $script:RunsXaml) {
+        foreach ($x in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunXaml, $script:TenantXaml, $script:RunsXaml, $script:UpdateXaml) {
             { [xml]($x.Replace('STYLES', $script:ConsoleStyles)) } | Should -Not -Throw
         }
     }
@@ -799,6 +799,202 @@ Describe 'Saved sign-in' {
     }
 }
 
+Describe 'Updating' {
+    BeforeAll {
+        $script:UpdateKeep = $script:DataRoot
+        $script:Sha = 'a' * 40
+        function Get-RawId { param([byte[]]$Bytes) [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData([byte[]]([Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)`0") + $Bytes))).ToLowerInvariant() }
+        # A made-up version: its files, the ZIP GitHub would return, and the answers of its API.
+        function New-TestVersion { param([hashtable]$Files)
+            $script:VersionFiles = $Files
+            $script:VersionZip = Join-Path $TestDrive "$([guid]::NewGuid()).zip"
+            $zip = [IO.Compression.ZipFile]::Open($script:VersionZip, 'Create')
+            try { foreach ($k in $Files.Keys) { $stream = $zip.CreateEntry("Repo-$script:Sha/$k").Open(); $bytes = [Text.Encoding]::UTF8.GetBytes($Files[$k]); $stream.Write($bytes, 0, $bytes.Length); $stream.Dispose() } } finally { $zip.Dispose() }
+            $script:Tree = @($Files.Keys | ForEach-Object { [pscustomobject]@{ path = $_; type = 'blob'; mode = '100644'; sha = Get-RawId ([Text.Encoding]::UTF8.GetBytes($Files[$_])) } })
+            $script:Checks = @([pscustomobject]@{ status = 'completed'; conclusion = 'success'; app = [pscustomobject]@{ slug = 'github-actions' } }) }
+    }
+    AfterAll { $script:DataRoot = $script:UpdateKeep }
+    BeforeEach {
+        $script:DataRoot = Join-Path $TestDrive ([guid]::NewGuid())
+        $script:Tool = Join-Path $TestDrive ([guid]::NewGuid()); $null = New-Item -ItemType Directory -Path (Join-Path $script:Tool 'queries')
+        $script:ToolScript = Join-Path $script:Tool 'Perception-Operation-Console.ps1'
+        $old = [ordered]@{ 'Perception-Operation-Console.ps1' = "'old'`n"; 'Start-Console.cmd' = "same`n"; 'CHANGELOG.md' = "# Changelog`n`n## 2026-12-01`n`n### Changes`n`n- Old entry.`n"; 'queries/a.kql' = "old query`n"; 'my-rates.json' = "{}" }
+        foreach ($k in $old.Keys) { [IO.File]::WriteAllText((Join-Path $script:Tool $k), $old[$k]) }
+        New-TestVersion @{ 'Perception-Operation-Console.ps1' = "'new'`n"; 'Start-Console.cmd' = "same`n"; 'queries/a.kql' = "new query`n"; 'queries/b.kql' = "added`n"
+            'CHANGELOG.md' = "# Changelog`n`n## 2026-12-24`n`n### New features`n`n- **Updates** with ``one`` click.`n`n## 2026-12-01`n`n### Changes`n`n- Old entry.`n" }
+        Mock Invoke-RestMethod {
+            if ("$Uri" -like '*/commits/main') { [pscustomobject]@{ sha = $script:Sha; commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-12-24T01:00:00Z' } } } }
+            elseif ("$Uri" -like '*/check-runs') { [pscustomobject]@{ check_runs = $script:Checks } }
+            else { [pscustomobject]@{ truncated = $false; tree = $script:Tree } } }
+        Mock Invoke-WebRequest { Copy-Item -LiteralPath $script:VersionZip -Destination $OutFile }
+    }
+    It 'fetches a checked version without touching the tool, then installs it and keeps the earlier files' {
+        $p = Get-UpdatePackage -ScriptPath $script:ToolScript
+        $p.Date | Should -Be '2026-12-24'
+        @($p.Changed | Sort-Object) | Should -Be @('CHANGELOG.md', 'Perception-Operation-Console.ps1', 'queries/a.kql', 'queries/b.kql')
+        $p.News | Should -Be "2026-12-24 - New features`n- Updates with one click."
+        Get-Content -Raw $script:ToolScript | Should -Be "'old'`n"
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Uri -eq "$script:RepoUrl/archive/$script:Sha.zip" }
+        Install-UpdatePackage -Package $p -ScriptPath $script:ToolScript
+        Get-Content -Raw $script:ToolScript | Should -Be "'new'`n"
+        Get-Content -Raw (Join-Path $script:Tool 'queries/b.kql') | Should -Be "added`n"
+        Join-Path $script:Tool 'my-rates.json' | Should -Exist
+        Get-Content -Raw (Join-Path $script:DataRoot 'previous-version/Perception-Operation-Console.ps1') | Should -Be "'old'`n"
+        @((Get-UpdatePackage -ScriptPath $script:ToolScript).Changed).Count | Should -Be 0
+    }
+    It 'puts the earlier files back when one cannot be written' {
+        $p = Get-UpdatePackage -ScriptPath $script:ToolScript
+        $lock = [IO.File]::Open($script:ToolScript, 'Open', 'Read', 'Read')
+        try { { Install-UpdatePackage -Package $p -ScriptPath $script:ToolScript } | Should -Throw 'The update could not be installed, and the earlier files were put back*' } finally { $lock.Dispose() }
+        Get-Content -Raw (Join-Path $script:Tool 'queries/a.kql') | Should -Be "old query`n"
+        Join-Path $script:Tool 'queries/b.kql' | Should -Not -Exist
+        Get-Content -Raw $script:ToolScript | Should -Be "'old'`n"
+    }
+    It 'refuses a version that <Name>' -ForEach @(
+        @{ Name = 'is still being checked'; Change = { $script:Checks[0].status = 'in_progress' }; Message = '*still being checked*' }
+        @{ Name = 'has no checks yet'; Change = { $script:Checks = @() }; Message = '*still being checked*' }
+        @{ Name = 'failed its checks'; Change = { $script:Checks[0].conclusion = 'failure' }; Message = '*did not pass its checks*' }
+        @{ Name = 'does not match its commit'; Change = { $script:Tree[0].sha = 'b' * 40 }; Message = 'The download does not match*' }
+        @{ Name = 'misses a file'; Change = { $script:Tree += [pscustomobject]@{ path = 'more.txt'; type = 'blob'; mode = '100644'; sha = 'b' * 40 } }; Message = 'The download is not complete*' }
+        @{ Name = 'names a file outside the folder'; Change = { $script:Tree += [pscustomobject]@{ path = '../evil.ps1'; type = 'blob'; mode = '100644'; sha = 'b' * 40 } }; Message = '*cannot be installed*' }
+        @{ Name = 'names an absolute path'; Change = { $script:Tree += [pscustomobject]@{ path = 'C:/evil.ps1'; type = 'blob'; mode = '100644'; sha = 'b' * 40 } }; Message = '*cannot be installed*' }
+        @{ Name = 'holds a link'; Change = { $script:Tree[0].mode = '120000' }; Message = '*cannot be installed*' }
+        @{ Name = 'does not parse'; Change = { New-TestVersion @{ 'Perception-Operation-Console.ps1' = 'if ('; 'Start-Console.cmd' = 'x'; 'CHANGELOG.md' = 'x' } }; Message = 'The latest version cannot be read by PowerShell*' }
+    ) {
+        . $Change
+        { Get-UpdatePackage -ScriptPath $script:ToolScript } | Should -Throw $Message
+        Get-Content -Raw $script:ToolScript | Should -Be "'old'`n"
+    }
+    It 'updates by itself only when that was chosen, once, and never under another open console' {
+        Mock Get-OtherConsole { }
+        Mock Complete-ConsoleUpdate { }
+        Mock Write-Host { }
+        Invoke-AutomaticUpdate -Parameters @{} -ScriptPath $script:ToolScript | Should -BeFalse
+        Set-ConsoleSetting -Name 'AutoUpdate' -Value $true
+        Invoke-AutomaticUpdate -Parameters @{} -ScriptPath $script:ToolScript | Should -BeTrue
+        try { $env:PERCEPTION_UPDATED = '2026-12-24'; Invoke-AutomaticUpdate -Parameters @{} -ScriptPath $script:ToolScript | Should -BeFalse } finally { $env:PERCEPTION_UPDATED = $null }
+        Mock Get-OtherConsole { [pscustomobject]@{ ProcessId = 1 } }
+        Invoke-AutomaticUpdate -Parameters @{} -ScriptPath $script:ToolScript | Should -BeFalse
+        Mock Get-OtherConsole { }
+        $script:Checks[0].conclusion = 'failure'
+        Invoke-AutomaticUpdate -Parameters @{} -ScriptPath $script:ToolScript | Should -BeFalse
+        $null = New-Item -ItemType Directory -Path (Join-Path $script:Tool '.git')
+        Get-UpdateBlock -ScriptPath $script:ToolScript | Should -BeLike '*git pull*'
+        Should -Invoke Complete-ConsoleUpdate -Times 1 -Exactly
+    }
+    It 'opens again with the parameters it was started with' {
+        @(Get-RestartArgument ([ordered]@{ Gui = [switch]$true; AllowRun = [switch]$true; DeviceCode = [switch]$false; TenantId = 'contoso.com'; ClientId = '' })) | Should -Be @('-AllowRun', '-Gui', '-TenantId', 'contoso.com')
+    }
+    It 'counts other consoles from this folder, not the ones it was started from' {
+        Mock Get-CimInstance {
+            $line = "pwsh -File `"$script:ToolScript`" -Gui"
+            [pscustomobject]@{ ProcessId = $PID; ParentProcessId = 900001; Name = 'pwsh.exe'; CommandLine = $line }
+            [pscustomobject]@{ ProcessId = 900001; ParentProcessId = 900002; Name = 'pwsh.exe'; CommandLine = $line }
+            [pscustomobject]@{ ProcessId = 900003; ParentProcessId = 900002; Name = 'pwsh.exe'; CommandLine = $line }
+            [pscustomobject]@{ ProcessId = 900004; ParentProcessId = 900002; Name = 'pwsh.exe'; CommandLine = 'pwsh -File C:\other\Perception-Operation-Console.ps1 -Gui' }
+            [pscustomobject]@{ ProcessId = 900005; ParentProcessId = 900002; Name = 'pwsh.exe'; CommandLine = "pwsh -File `"$script:ToolScript`" -Collect" } }
+        @(Get-OtherConsole -ScriptPath $script:ToolScript).ProcessId | Should -Be @(900003)
+    }
+    It 'counts a changed query or launcher as a change to the script' {
+        $folder = Split-Path -Parent $PSScriptRoot
+        Get-ShippedFingerprint -Folder $folder | Should -Be $script:ShippedFingerprint -Because 'a query or Start-Console.cmd changed: set $script:ShippedFingerprint to the value Get-ShippedFingerprint returns'
+    }
+    It 'shows the notice in the window, and what is new before anything is replaced' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        Initialize-ToneConverter; Set-ConsoleTheme 'Light'
+        try {
+            $win = New-ConsoleWindow $script:MainXaml
+            $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml; $script:Ui['Window'] = $win
+            "$($script:Ui.UpdateBar.Visibility)" | Should -Be 'Collapsed'
+            Show-UpdateBar 'A newer version of this console is available.'
+            Set-ConsoleStatus 'Reading the last 7 days.'
+            "$($script:Ui.UpdateBar.Visibility)", $script:Ui.UpdateText.Text | Should -Be @('Visible', 'A newer version of this console is available.')
+            $u = New-ConsoleWindow $script:UpdateXaml
+            $x = Get-NamedElements -Window $u -Xaml $script:UpdateXaml; $u.Tag = $x
+            $package = Get-UpdatePackage -ScriptPath $script:ToolScript
+            Show-UpdatePackage -Elements $x -Package $package
+            $x.UpdateInstall.IsEnabled | Should -BeTrue
+            $x.UpdateNews.Text | Should -BeLike '*Updates with one click.'
+            $script:Work = [Collections.Generic.List[object]]::new(); $script:PendingUpdate = $null
+            Mock Get-OtherConsole { [pscustomobject]@{ ProcessId = 1 } }
+            Start-ConsoleUpdate $u
+            $script:PendingUpdate | Should -BeNullOrEmpty
+            $x.UpdateNote.Text | Should -BeLike 'Close the other consoles*'
+            Mock Get-OtherConsole { }
+            Start-ConsoleUpdate $u
+            $script:PendingUpdate.Commit | Should -Be $script:Sha
+            Show-UpdatePackage -Elements $x -Problem 'Offline'
+            $x.UpdateNote.Text | Should -Be 'Offline'
+            $u.Close()
+        } finally { $script:Ui = $null; $script:PendingUpdate = $null }
+    }
+}
+
+Describe 'Changes made by agents without the workspace audit tables' {
+    BeforeAll {
+        $script:AgentApp = '11111111-aaaa-4bbb-8ccc-000000000001'; $script:AgentUser = '11111111-aaaa-4bbb-8ccc-000000000002'
+        function New-AuditEvent { param($Id, $User, $App, $Principal, $Operation = 'Add conditional access policy', $At = '2026-11-27T10:00:00Z')
+            [pscustomobject]@{ id = $Id; activityDateTime = [datetime]::Parse($At).ToUniversalTime(); activityDisplayName = $Operation; category = 'Policy'; result = 'success'; loggedByService = 'Conditional Access'
+                initiatedBy = [pscustomobject]@{ user = $(if ($User) { [pscustomobject]@{ id = $User } }); app = $(if ($App -or $Principal) { [pscustomobject]@{ appId = $App; servicePrincipalId = $Principal; displayName = "O'Agent" } }) }
+                targetResources = @([pscustomobject]@{ id = 'p1'; displayName = 'Block device code' }) } }
+    }
+    BeforeEach {
+        $script:PolicyError = 'Response status code does not indicate success: 400 (Bad Request). | BadRequest: Operator source expression should be table or column. Fix semantic errors in your query.'
+        Mock Invoke-NamedQuery { if ($Name -eq 'perception-agent-inventory') { [pscustomobject]@{ AgentName = 'Identity Risk Reduction Agent'; EntraAgentID = $script:AgentApp; AgentUserId = $script:AgentUser } } else { throw $script:PolicyError } }
+        Mock Get-DirectoryObjectName { @{ $script:AgentApp = [pscustomobject]@{ Name = "O'Agent"; Type = 'agentIdentity' } } }
+        $script:AuditUris = [Collections.Generic.List[string]]::new()
+        Mock Get-GraphAll { $script:AuditUris.Add([uri]::UnescapeDataString($Uri))
+            New-AuditEvent 'e1' -Principal $script:AgentApp.ToUpperInvariant()
+            New-AuditEvent 'e1' -Principal $script:AgentApp
+            New-AuditEvent 'e2' -User $script:AgentUser -Operation 'Update policy' -At '2026-11-28T10:00:00Z'
+            New-AuditEvent 'e3' -Principal '99999999-aaaa-4bbb-8ccc-000000000009'
+            New-AuditEvent 'e4' -User $script:AgentUser -Operation 'Get tenant details' }
+    }
+    It 'reads the Entra audit log, and counts an event once and only when an id is the agent''s' {
+        $rows = @(Invoke-PolicyChangeQuery -Parameters @{ window = '7d' })
+        $rows.Operation | Should -Be @('Update policy', 'Add conditional access policy')
+        $rows.ActorType | Should -Be @('Agent user', 'Agent identity')
+        $rows[1].Agent, $rows[1].Target, $rows[1].Source | Should -Be @('Identity Risk Reduction Agent', 'Block device code', 'Entra audit')
+        $rows[0].Timestamp | Should -Be '2026-11-28T10:00:00.000Z'
+        $script:PolicyChangeNote | Should -BeLike '*Intune changes are not included.'
+        $script:AuditUris.Count | Should -Be 1
+        $script:AuditUris[0] | Should -BeLike "*initiatedBy/user/id eq '$($script:AgentUser)'*initiatedBy/app/appId eq '$($script:AgentApp)'*initiatedBy/app/displayName eq 'O''Agent'*"
+        $since = [datetime]::Parse([regex]::Match($script:AuditUris[0], 'ge (\S+)').Groups[1].Value).ToUniversalTime()
+        [Math]::Round(((Get-Date).ToUniversalTime() - $since).TotalDays) | Should -Be 7
+    }
+    It 'asks for 30 ids and names at a time' {
+        Mock Invoke-NamedQuery { if ($Name -eq 'perception-agent-inventory') { 1..40 | ForEach-Object { [pscustomobject]@{ AgentName = 'Agent'; EntraAgentID = ''; AgentUserId = [guid]::NewGuid() } } } else { throw $script:PolicyError } }
+        $null = Invoke-PolicyChangeQuery
+        @($script:AuditUris | ForEach-Object { [regex]::Matches($_, "user/id eq '").Count }) | Should -Be @(30, 10)
+    }
+    It 'returns the columns of the query' {
+        $kql = Get-QueryText 'perception-agent-policy-changes'
+        $rows = @(Invoke-PolicyChangeQuery)
+        foreach ($column in $rows[0].PSObject.Properties.Name) { $kql | Should -Match "\b$column\b" }
+    }
+    It 'uses the workspace when it answers, and keeps every other failure' {
+        Mock Invoke-NamedQuery { [pscustomobject]@{ Operation = 'From the workspace' } }
+        (Invoke-PolicyChangeQuery).Operation | Should -Be 'From the workspace'
+        $script:PolicyChangeNote | Should -Be ''
+        Mock Invoke-NamedQuery { throw 'Quota exceeded' }
+        { Invoke-PolicyChangeQuery } | Should -Throw 'Quota exceeded'
+        Should -Invoke Get-GraphAll -Times 0 -Exactly
+    }
+    It 'says why when the Entra audit log cannot be read either' {
+        Mock Get-GraphAll { throw 'Forbidden' }
+        $message = try { Invoke-PolicyChangeQuery } catch { $_.Exception.Message }
+        $message | Should -BeLike 'The AuditLogs and IntuneAuditLogs tables are not in*and the Entra audit log could not be read from Microsoft Graph: Forbidden'
+        Get-HuntingFailureText -Name 'perception-agent-policy-changes' -Message $message | Should -Be $message
+    }
+    It 'is marked partial in a collection, and is what the page uses' {
+        Mock Write-Source { }
+        $rows = @(Invoke-HuntingSource -Name 'perception-agent-policy-changes' -Days 7 -Filter { $_.Operation -eq 'Update policy' })
+        $rows.Count | Should -Be 1
+        Should -Invoke Write-Source -Times 1 -Exactly -ParameterFilter { $Status -eq 'partial' -and @($Rows).Count -eq 1 -and $ErrorText -like '*Intune changes are not included.' }
+        (Get-QueryViews 'Changes' | Where-Object Label -EQ 'Changes made by agents').Command | Should -Be 'Invoke-PolicyChangeQuery'
+    }
+}
+
 Describe 'Graph error text' {
     It 'keeps the service reason when the error body is indented JSON' {
         $detail = "`n{`n  `"error`": {`n    `"code`": `"BadRequest`",`n    `"message`": `"Operator source expression should be table or column.`"`n  }`n}" -replace '\r?\n', ' '
@@ -892,7 +1088,7 @@ Describe 'Grid columns' {
         try {
             foreach ($theme in 'Light', 'Dark') {
                 Set-ConsoleTheme $theme
-                foreach ($xaml in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml) {
+                foreach ($xaml in $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml, $script:UpdateXaml) {
                     $win = New-ConsoleWindow $xaml
                     $win.Background.Color.ToString() | Should -Be ('#FF' + $script:ThemePalette[$theme].Canvas.TrimStart('#'))
                     $win.Close()
@@ -921,7 +1117,7 @@ Describe 'Grid columns' {
     }
     It 'colours windows only with live references to the theme' {
         $names = @($script:ThemePalette.Light.Keys)
-        foreach ($xaml in $script:ConsoleStyles, $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml) {
+        foreach ($xaml in $script:ConsoleStyles, $script:MainXaml, $script:SessionXaml, $script:CallsXaml, $script:RunsXaml, $script:RunXaml, $script:TenantXaml, $script:UpdateXaml) {
             $xaml | Should -Not -Match ('\{StaticResource (' + ($names -join '|') + ')\}')
             $xaml | Should -Not -Match '="#[0-9A-Fa-f]{6}"'
             foreach ($m in [regex]::Matches($xaml, '\{DynamicResource (\w+)\}')) { $m.Groups[1].Value | Should -BeIn $names }

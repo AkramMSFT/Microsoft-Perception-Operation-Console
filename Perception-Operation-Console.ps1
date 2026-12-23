@@ -159,6 +159,11 @@ if ((Test-Path -LiteralPath $script:OldDataRoot) -and -not (Test-Path -LiteralPa
 $script:LatestPage = 'https://github.com/AkramMSFT/Microsoft-Perception-Operation-Console#quick-start'
 $script:LatestTree = 'https://api.github.com/repos/AkramMSFT/Microsoft-Perception-Operation-Console/git/trees/main'
 $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
+$script:RepoApi = 'https://api.github.com/repos/AkramMSFT/Microsoft-Perception-Operation-Console'
+$script:RepoUrl = 'https://github.com/AkramMSFT/Microsoft-Perception-Operation-Console'
+# The queries and Start-Console.cmd this script shipped with. The update check compares only this script, so this value makes a
+# change to those files a change to the script too; a test fails until it is set to what Get-ShippedFingerprint returns.
+$script:ShippedFingerprint = '3b89dda7d4c575eb32f73ee7a22f2a2efd75067c7dc052ff92fa3ff9cb1d8fda'
 
 # The Perception queries in the order they run. The inventory comes first: the identity, sign-in and directory sources need its agent ids.
 $script:CollectQueries = @(
@@ -189,6 +194,10 @@ $script:WorkspaceQueries = @{
     'perception-agent-policy-changes'             = 'AuditLogs and IntuneAuditLogs'
     'perception-agent-graph-requests-workspace'   = 'MicrosoftGraphActivityLogs'
 }
+# What Advanced Hunting answers when a table is not in the connected workspace. A union skips one missing table, but fails with
+# the second message when it is left with none.
+$script:MissingTablePattern = 'Failed to resolve table|source expression should be table or column'
+$script:NoAuditTables = 'The AuditLogs and IntuneAuditLogs tables are not in the Microsoft Sentinel workspace connected to Defender'
 # Audit operations that set up or change Perception agents.
 $script:SetupOperations = @(
     'CreateCopilotAgent', 'UpdateCopilotAgent', 'DeleteCopilotAgent',
@@ -401,8 +410,9 @@ function Connect-GraphSession {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Is this copy the latest? GitHub is asked at most once a day for the id of this script on main. It only ever leads to a notice,
-# and nothing about the tenant is sent. A git checkout, an unattended run, and PERCEPTION_AUDIT_NO_UPDATE_CHECK=1 skip it.
+# Is this copy the latest? GitHub is asked at most every four hours for the id of this script on main, and nothing about the tenant
+# is sent. A git checkout, an unattended run, and PERCEPTION_AUDIT_NO_UPDATE_CHECK=1 skip it. The console then offers to update:
+# it downloads the version main points at, checks it, and replaces its files after its window has closed.
 # ---------------------------------------------------------------------------------------------
 function Get-GitBlobId {
     param([string]$Path)
@@ -423,7 +433,7 @@ function Get-LatestBlobId {
             if ([string]$cached.Copy -eq $CopyId) {
                 if ([string]$cached.Latest -match $idPattern) { $known = [string]$cached.Latest }
                 $hours = ((Get-Date).ToUniversalTime() - ([datetime]$cached.At).ToUniversalTime()).TotalHours
-                if ($hours -ge 0 -and $hours -lt $(if ($known) { 24 } else { 1 })) { return $known }
+                if ($hours -ge 0 -and $hours -lt $(if ($known) { 4 } else { 1 })) { return $known }
             }
         } catch { Write-Verbose $_.Exception.Message }
     }
@@ -449,6 +459,192 @@ function Test-UpdateAvailable {
         $latest = Get-LatestBlobId -CopyId $mine
         [bool]($latest -and $latest -ne $mine)
     } catch { Write-Verbose $_.Exception.Message; $false }
+}
+
+# Whether a file is the one with this id, whichever line endings it was saved with.
+function Test-FileVersion {
+    param([string]$Path, [string]$Id)
+    if ((Get-GitBlobId -Path $Path) -eq $Id) { return $true }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData([byte[]]([Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0") + $bytes))) -eq $Id
+}
+
+function Get-ShippedFingerprint {
+    param([string]$Folder = $PSScriptRoot)
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $Folder 'queries') -Filter '*.kql' -File) + @(Get-Item -LiteralPath (Join-Path $Folder 'Start-Console.cmd'))
+    $lines = [string[]]@($files | ForEach-Object { "$($_.Name.ToLowerInvariant()):$(Get-GitBlobId -Path $_.FullName)" })
+    [Array]::Sort($lines, [StringComparer]::Ordinal)
+    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))
+    [Convert]::ToHexString($hash).ToLowerInvariant()
+}
+
+# Why this copy cannot replace its own files. Empty when it can.
+function Get-UpdateBlock {
+    param([string]$ScriptPath = $script:ScriptPath)
+    $folder = Split-Path -Parent $ScriptPath
+    if (Test-Path -LiteralPath (Join-Path $folder '.git')) { return 'This copy is a git checkout. Update it with git pull.' }
+    $probe = Join-Path $folder "update-$([guid]::NewGuid()).tmp"
+    try { [IO.File]::WriteAllText($probe, ''); [IO.File]::Delete($probe) }
+    catch { return "The folder $folder cannot be written to. Download the latest version from $script:LatestPage" }
+    ''
+}
+
+# The version main points at: its commit and the id of every file in it. Only a version whose checks on GitHub all passed counts.
+function Get-LatestVersion {
+    $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Perception-Operation-Console' }
+    $commit = Invoke-RestMethod -Uri "$script:RepoApi/commits/main" -Headers $headers -TimeoutSec 20
+    $sha = "$($commit.sha)"
+    if ($sha -notmatch '^[0-9a-f]{40}$') { throw 'GitHub did not say which version is the latest.' }
+    $checks = @((Invoke-RestMethod -Uri "$script:RepoApi/commits/$sha/check-runs" -Headers $headers -TimeoutSec 20).check_runs | Where-Object { $_.app.slug -eq 'github-actions' })
+    if (-not $checks -or @($checks | Where-Object { $_.status -ne 'completed' })) { throw 'The latest version is still being checked on GitHub. Try again in a few minutes.' }
+    if (@($checks | Where-Object { $_.conclusion -ne 'success' })) { throw 'The latest version did not pass its checks on GitHub, so it is not installed.' }
+    $tree = Invoke-RestMethod -Uri "$script:RepoApi/git/trees/$sha`?recursive=1" -Headers $headers -TimeoutSec 20
+    if ($tree.truncated) { throw 'GitHub did not list every file of the latest version.' }
+    $files = @($tree.tree | Where-Object { $_.type -eq 'blob' })
+    foreach ($f in $files) {
+        if ("$($f.path)" -notmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' -or "$($f.path)" -match '(^|/)\.\.?(/|$)|^\.git/' -or $f.mode -notin '100644', '100755' -or "$($f.sha)" -notmatch '^[0-9a-f]{40}$') { throw "The latest version holds a file that cannot be installed: $($f.path)" }
+    }
+    foreach ($name in 'Perception-Operation-Console.ps1', 'Start-Console.cmd', 'CHANGELOG.md') { if ($files.path -cnotcontains $name) { throw "The latest version has no $name." } }
+    [pscustomobject]@{ Commit = $sha; Date = "$(ConvertTo-UtcText $commit.commit.committer.date)".Substring(0, 10); Files = @($files | ForEach-Object { [pscustomobject]@{ Path = "$($_.path)"; Id = "$($_.sha)" } }) }
+}
+
+# The bytes of each file of a version, from the ZIP of its commit. Each is checked against the id the commit gives it.
+function Expand-VersionArchive {
+    param([string]$Path, [object]$Version, [string]$Folder)
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = @{}
+        foreach ($e in $archive.Entries) { $name = $e.FullName -replace '^[^/]+/', ''; if ($name -and -not $name.EndsWith('/')) { $entries[$name] = $e } }
+        foreach ($f in $Version.Files) {
+            $entry = $entries[$f.Path]
+            if (-not $entry -or $entry.Length -gt 50MB) { throw "The download is not complete: $($f.Path)" }
+            $memory = [IO.MemoryStream]::new(); $stream = $entry.Open()
+            try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+            $bytes = $memory.ToArray()
+            $id = [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData([byte[]]([Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0") + $bytes))).ToLowerInvariant()
+            if ($id -ne $f.Id) { throw "The download does not match the version on GitHub: $($f.Path)" }
+            $target = Join-Path $Folder $f.Path
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target)
+            [IO.File]::WriteAllBytes($target, $bytes)
+        }
+    } finally { $archive.Dispose() }
+}
+
+# What the new changelog says that this copy's does not, as plain text.
+function Get-ChangelogNews {
+    param([string]$Old, [string]$New)
+    $known = [Collections.Generic.HashSet[string]]::new([string[]]@($Old -split '\r?\n' | ForEach-Object { $_.Trim() }))
+    $date = ''; $section = ''; $shown = ''
+    $lines = foreach ($line in @($New -split '\r?\n')) {
+        if ($line -match '^## (.+)$') { $date = $Matches[1]; $section = '' }
+        elseif ($line -match '^### (.+)$') { $section = $Matches[1] }
+        elseif ($date -and $line -match '^- ' -and -not $known.Contains($line.Trim())) {
+            $heading = (@($date, $section) | Where-Object { $_ }) -join ' - '
+            if ($heading -ne $shown) { if ($shown) { '' }; $heading; $shown = $heading }
+            $line -replace '\*\*|`', ''
+        }
+    }
+    @($lines) -join "`n"
+}
+
+# Download and check the latest version. Nothing in the tool's folder changes here.
+function Get-UpdatePackage {
+    param([string]$ScriptPath = $script:ScriptPath)
+    $version = Get-LatestVersion
+    $toolFolder = Split-Path -Parent $ScriptPath
+    $changed = @($version.Files | Where-Object { $mine = Join-Path $toolFolder $_.Path; -not (Test-Path -LiteralPath $mine) -or -not (Test-FileVersion -Path $mine -Id $_.Id) })
+    $folder = Join-Path (Join-Path $script:DataRoot 'update') $version.Commit
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    $null = New-Item -ItemType Directory -Force -Path $folder
+    $zip = Join-Path $folder 'version.zip'
+    Invoke-WebRequest -Uri "$script:RepoUrl/archive/$($version.Commit).zip" -OutFile $zip -TimeoutSec 60 -Headers @{ 'User-Agent' = 'Perception-Operation-Console' }
+    $files = Join-Path $folder 'files'
+    Expand-VersionArchive -Path $zip -Version $version -Folder $files
+    Remove-Item -LiteralPath $zip
+    $problems = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile((Join-Path $files 'Perception-Operation-Console.ps1'), [ref]$null, [ref]$problems)
+    if ($problems) { throw 'The latest version cannot be read by PowerShell, so it is not installed.' }
+    $log = Join-Path $toolFolder 'CHANGELOG.md'
+    $news = Get-ChangelogNews -Old $(if (Test-Path -LiteralPath $log) { Get-Content -Raw -LiteralPath $log }) -New (Get-Content -Raw -LiteralPath (Join-Path $files 'CHANGELOG.md'))
+    [pscustomobject]@{ Commit = $version.Commit; Date = $version.Date; Folder = $files; Changed = @($changed | ForEach-Object Path); News = $news }
+}
+
+# Put a checked version in place. The files it replaces are copied to previous-version in the data folder first, and are put back
+# if any file cannot be written. Files the version does not have, such as a rate card, stay.
+function Install-UpdatePackage {
+    param([object]$Package, [string]$ScriptPath = $script:ScriptPath)
+    $toolFolder = Split-Path -Parent $ScriptPath
+    $backup = Join-Path $script:DataRoot 'previous-version'
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    $null = New-Item -ItemType Directory -Force -Path $backup
+    # The script goes last: until then this copy still counts as the older one.
+    $paths = @($Package.Changed | Sort-Object { $_ -eq 'Perception-Operation-Console.ps1' })
+    foreach ($path in $paths) {
+        $mine = Join-Path $toolFolder $path
+        if (-not (Test-Path -LiteralPath $mine)) { continue }
+        $copy = Join-Path $backup $path
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copy)
+        Copy-Item -LiteralPath $mine -Destination $copy
+    }
+    $written = [Collections.Generic.List[string]]::new()
+    try {
+        foreach ($path in $paths) {
+            $mine = Join-Path $toolFolder $path
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mine)
+            $written.Add($path)
+            [IO.File]::Copy((Join-Path $Package.Folder $path), $mine, $true)
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        foreach ($path in $written) {
+            $mine = Join-Path $toolFolder $path; $copy = Join-Path $backup $path
+            try { if (Test-Path -LiteralPath $copy) { [IO.File]::Copy($copy, $mine, $true) } elseif (Test-Path -LiteralPath $mine) { [IO.File]::Delete($mine) } } catch { Write-Verbose $_.Exception.Message }
+        }
+        throw "The update could not be installed, and the earlier files were put back: $reason"
+    }
+}
+
+# Other consoles started from this folder. Each background task reads the script again, so replacing it under an open console
+# would mix two versions. The processes this one was started from, such as the console before an update, do not count.
+function Get-OtherConsole {
+    param([string]$ScriptPath = $script:ScriptPath)
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine)
+    $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+    $own = [Collections.Generic.HashSet[int]]::new(); $id = $PID
+    while ($id -and $byId.ContainsKey([int]$id) -and $own.Add([int]$id)) { $id = $byId[[int]$id].ParentProcessId }
+    @($all | Where-Object { $_.Name -eq 'pwsh.exe' -and "$($_.CommandLine)".IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and "$($_.CommandLine)" -match '\s-Gui\b' -and -not $own.Contains([int]$_.ProcessId) })
+}
+
+function Get-RestartArgument {
+    param([Collections.IDictionary]$Parameters)
+    foreach ($name in @($Parameters.Keys | Sort-Object)) {
+        $value = $Parameters[$name]
+        if ($value -is [switch] -or $value -is [bool]) { if ($value) { "-$name" } } elseif ("$value") { "-$name"; "$value" }
+    }
+}
+
+# Install a checked version and open the console again in the same terminal, with the parameters it was started with.
+function Complete-ConsoleUpdate {
+    param([object]$Package, [Collections.IDictionary]$Parameters, [string]$ScriptPath = $script:ScriptPath)
+    Install-UpdatePackage -Package $Package -ScriptPath $ScriptPath
+    Write-Host "Updated to the version of $($Package.Date). The files it replaced are in $(Join-Path $script:DataRoot 'previous-version')." -ForegroundColor Green
+    $env:PERCEPTION_UPDATED = $Package.Date
+    try { & (Get-Process -Id $PID).Path -NoProfile -STA -File $ScriptPath @(Get-RestartArgument $Parameters) | Out-Host }
+    finally { $env:PERCEPTION_UPDATED = $null }
+}
+
+# With automatic updates chosen, update before signing in. A version that cannot be fetched or checked leaves this copy as it is.
+function Invoke-AutomaticUpdate {
+    param([Collections.IDictionary]$Parameters, [string]$ScriptPath = $script:ScriptPath)
+    if (-not (Get-ConsoleSetting)['AutoUpdate'] -or $env:PERCEPTION_UPDATED -or (Get-UpdateBlock -ScriptPath $ScriptPath)) { return $false }
+    try {
+        if (@(Get-OtherConsole -ScriptPath $ScriptPath)) { throw 'Another console from this folder is open. Close it first.' }
+        Write-Host 'Updating to the latest version...' -ForegroundColor Cyan
+        $package = Get-UpdatePackage -ScriptPath $ScriptPath
+        if (-not $package.Changed) { return $false }
+    } catch { Write-Host "Not updated: $($_.Exception.Message)" -ForegroundColor Yellow; return $false }
+    try { Complete-ConsoleUpdate -Package $package -Parameters $Parameters -ScriptPath $ScriptPath } catch { Write-Host $_.Exception.Message -ForegroundColor Yellow; return $false }
+    $true
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -570,6 +766,7 @@ function ConvertTo-FlatRow {
 
 function Get-HuntingFailureText {
     param([string]$Name, [string]$Message)
+    if ($Message.StartsWith("$script:NoAuditTables, and")) { return $Message }
     if ($script:WorkspaceQueries.ContainsKey($Name) -and $Message -match 'AuditLogs|IntuneAuditLogs|MicrosoftGraphActivityLogs|Failed to resolve table|source expression should be table or column') {
         $tables = $script:WorkspaceQueries[$Name]
         if ($tables -match ' and ') { return "The $tables tables are not in the Microsoft Sentinel workspace connected to Defender. Send them there to see this source." }
@@ -700,10 +897,19 @@ function Invoke-HuntingSource {
     param([string]$Name, [int]$Days, [hashtable]$Parameters = @{}, [string]$File = "hunting-$Name.csv", [scriptblock]$Filter)
     $started = Get-Date
     try {
-        $text = Get-QueryText $Name
-        $text = Set-KqlParameter -Text $text -Name 'window' -Value "${Days}d"
-        foreach ($k in $Parameters.Keys) { $text = Set-KqlParameter -Text $text -Name $k -Value $Parameters[$k] }
-        $rows = Invoke-HuntingQuery -Text $text
+        if ($Name -eq 'perception-agent-policy-changes') {
+            $rows = @(Invoke-PolicyChangeQuery -Name $Name -Parameters (@{ window = "${Days}d" } + $Parameters))
+            if ($script:PolicyChangeNote) {
+                if ($Filter) { $rows = @($rows | Where-Object $Filter) }
+                Write-Source -Source "Hunting: $Name" -File $File -Rows $rows -Started $started -Request "GET /v1.0/auditLogs/directoryAudits by each agent, $Days days" -ErrorText $script:PolicyChangeNote -Status 'partial'
+                return $rows
+            }
+        } else {
+            $text = Get-QueryText $Name
+            $text = Set-KqlParameter -Text $text -Name 'window' -Value "${Days}d"
+            foreach ($k in $Parameters.Keys) { $text = Set-KqlParameter -Text $text -Name $k -Value $Parameters[$k] }
+            $rows = Invoke-HuntingQuery -Text $text
+        }
         if ($Filter) { $rows = @($rows | Where-Object $Filter) }
         Write-Source -Source "Hunting: $Name" -File $File -Rows @($rows | ForEach-Object { ConvertTo-FlatRow $_ }) -Started $started -Request "runHuntingQuery $Name.kql, $Days days"
         return $rows
@@ -2375,6 +2581,58 @@ function Invoke-NamedQuery {
     @(Invoke-HuntingQuery -Text $text | ForEach-Object { ConvertTo-FlatRow $_ })
 }
 
+# Changes made by Perception agents, from the Microsoft Entra audit log in Microsoft Graph, with the columns of
+# perception-agent-policy-changes. Entra can leave an application's id empty and give only its service principal id, which cannot
+# be filtered on, so applications are asked for by id or name, and an event counts only when one of its ids is the agent's.
+function Get-AgentEntraChange {
+    param([int]$Days = 30)
+    $users = @{}; $apps = @{}
+    foreach ($a in @(Invoke-NamedQuery -Name 'perception-agent-inventory')) {
+        if ("$($a.AgentUserId)" -match $script:GuidPattern) { $users["$($a.AgentUserId)".ToLowerInvariant()] = "$($a.AgentName)" }
+        if ("$($a.EntraAgentID)" -match $script:GuidPattern) { $apps["$($a.EntraAgentID)".ToLowerInvariant()] = "$($a.AgentName)" }
+    }
+    $directory = @{}
+    if ($apps.Count) { try { $directory = Get-DirectoryObjectName -Ids @($apps.Keys) } catch { Write-Verbose $_.Exception.Message } }
+    $names = @(@($apps.Values) + @($directory.Values | ForEach-Object { "$($_.Name)" }) | Where-Object { $_ } | Sort-Object -Unique)
+    $tests = @($users.Keys | ForEach-Object { "initiatedBy/user/id eq '$_'" }) + @($apps.Keys | ForEach-Object { "initiatedBy/app/appId eq '$_'" }) +
+        @($names | ForEach-Object { "initiatedBy/app/displayName eq '$($_ -replace "'", "''")'" })
+    $since = (Get-Date).ToUniversalTime().AddDays(-$Days).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    # Graph throttles the audit log after a few requests and refuses a filter of more than about 40 tests, so 30 go in each.
+    $rows = for ($i = 0; $i -lt $tests.Count; $i += 30) {
+        $filter = [uri]::EscapeDataString("activityDateTime ge $since and ($($tests[$i..([Math]::Min($i + 29, $tests.Count - 1))] -join ' or '))")
+        foreach ($e in (Get-GraphAll "$script:GraphV1/auditLogs/directoryAudits?`$filter=$filter&`$top=500")) {
+            $user = "$($e.initiatedBy.user.id)".ToLowerInvariant()
+            $app = @("$($e.initiatedBy.app.appId)", "$($e.initiatedBy.app.servicePrincipalId)" | ForEach-Object { $_.ToLowerInvariant() } | Where-Object { $_ -and $apps.ContainsKey($_) }) | Select-Object -First 1
+            $agent = if ($user -and $users.ContainsKey($user)) { $users[$user] } elseif ($app) { $apps[$app] } else { '' }
+            if (-not $agent -or $e.activityDisplayName -match '^(Get|List|Validate|Read) ' -or -not $seen.Add("$($e.id)")) { continue }
+            $target = @($e.targetResources | Where-Object { $_ }) | Select-Object -First 1
+            [pscustomobject][ordered]@{
+                Timestamp = ConvertTo-UtcText $e.activityDateTime; Source = 'Entra audit'; Service = "$($e.loggedByService)"; Category = "$($e.category)"
+                Operation = "$($e.activityDisplayName)"; Agent = $agent; ActorType = if ($app) { 'Agent identity' } else { 'Agent user' }
+                Target = "$($target.displayName)"; TargetId = "$($target.id)"; Result = "$($e.result)"
+            }
+        }
+    }
+    @($rows | Sort-Object Timestamp -Descending)
+}
+
+# perception-agent-policy-changes, or the Entra part of it from Microsoft Graph when the workspace has neither audit table. Every
+# other failure stays one. PolicyChangeNote says which of the two answered, because an empty result must not read as no Intune
+# changes when Intune was not read.
+$script:PolicyChangeNote = ''
+function Invoke-PolicyChangeQuery {
+    param([string]$Name = 'perception-agent-policy-changes', [hashtable]$Parameters = @{})
+    $script:PolicyChangeNote = ''
+    try { return @(Invoke-NamedQuery -Name $Name -Parameters $Parameters) }
+    catch { if ("$($_.Exception.Message)" -notmatch $script:MissingTablePattern) { throw } }
+    $days = if ("$($Parameters['window'])" -match '^(\d+)d$') { [int]$Matches[1] } else { 30 }
+    try { $rows = @(Get-AgentEntraChange -Days $days) }
+    catch { throw "$script:NoAuditTables, and the Entra audit log could not be read from Microsoft Graph: $($_.Exception.Message)" }
+    $script:PolicyChangeNote = "$script:NoAuditTables`: Entra changes were read from the Entra audit log in Microsoft Graph, and Intune changes are not included."
+    $rows
+}
+
 # Names and real types for the objects an agent touched. Hunting names most groups and service principals from the exposure
 # graph, but few users and no applications or roles, so the rest are read from Microsoft Graph with the signed-in user's
 # directory permissions. Graph also returns each object's real type, which explains a failed request for an id of another type,
@@ -2700,7 +2958,7 @@ function Get-HomeCards {
     else { [pscustomobject]@{ Key = 'playbooks'; Title = 'Playbooks'; Value = '-'; Note = 'Select to load them from the Perception MCP server (browser sign-in)'; Target = 'Playbooks'; Icon = [string][char]0xE768; Tone = 'neutral' } }
     & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' ([char]0xE81C) {
         param($rows)
-        (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents', $(if ($rows.Count) { 'warn' } else { 'ok' })
+        (Format-Count $rows.Count), 'Entra, Conditional Access and PIM changes by Perception agents; Intune changes only when the workspace has the Intune audit log', $(if ($rows.Count) { 'warn' } else { 'ok' })
     }
 }
 
@@ -2822,7 +3080,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Reads and changes per agent'; Query = 'perception-agent-reads-and-changes'; AgentParameter = $true; MaxDays = 30; Note = 'Whether each agent only read or also changed something, as far as the records show: Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user. Work done only through an agent''s own tools, such as the Web App Pen Test Agent''s requests to the application it tests, is not recorded; actions submitted or decided through the unified actions tools are counted in ActionDecisions.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Action decisions and approvals'; Query = 'perception-agent-action-decisions'; AgentParameter = $true; MaxDays = 30; Note = 'Each action an agent reviewed, submitted or decided through the unified actions tools, and each Web App Pen Test plan the agent recorded as approved. For actions, DecidedBy is the person who signed in to the UnifiedActions application seconds before the decision, from the Entra sign-in logs; WentToAzure says whether the decision continued to Azure Resource Manager, which an approval that changes Azure does, and AzureChanges lists the changes UnifiedActions then wrote as that person. For pen test plans, which leave no sign-in, DecidedBy is the last person who invoked the session before the plan was recorded. Whether a decision was an approval or a rejection, and who gave it, are confirmed in the session transcript: open the session, load the transcript and choose Approvals.' }
-        [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users. Needs the AuditLogs and IntuneAuditLogs tables.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; Command = 'Invoke-PolicyChangeQuery'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users, from the AuditLogs and IntuneAuditLogs tables. When the workspace has neither table, Entra changes are read from the Entra audit log in Microsoft Graph and Intune changes are not included.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Conditional Access changes by agents'; Query = 'perception-agent-conditional-access-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Conditional Access policies an agent created, changed or deleted, from the Microsoft Entra audit log: the actor, the policy, the operation and the state it set (on, off or report-only). An agent counts when Entra marks the actor as an agent, or the actor is a Perception agent identity or agent user. Changes by people and other applications are left out; run perception-agent-conditional-access-changes with agentsOnly = false on the Hunting page for every change. Needs the AuditLogs table.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Agent setup and role changes'; Query = 'perception-agent-setup-and-role-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who enabled, edited or removed an agent or its trigger, and which roles the agent user received.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Billing setup and budgets'; Query = 'perception-billing-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who set up or changed the Perception pay-as-you-go entitlement in Azure, and Azure budgets that may cover Perception spend.' }
@@ -3478,6 +3736,7 @@ STYLES
             <ComboBoxItem Content="Last 1 day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
           </ComboBox>
           <Button x:Name="ThemeButton" Style="{StaticResource IconBtn}" ToolTip="Light or dark mode" AutomationProperties.Name="Light or dark mode"/>
+          <Button x:Name="UpdateButton" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Updates" AutomationProperties.Name="Updates"/>
           <Button x:Name="Refresh" Content="&#xE72C;" Style="{StaticResource IconBtn}" ToolTip="Refresh"/>
           <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
         </StackPanel>
@@ -3491,6 +3750,13 @@ STYLES
             </StackPanel>
           </Border>
         </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border x:Name="UpdateBar" DockPanel.Dock="Top" Visibility="Collapsed" Background="{DynamicResource AccentSoft}" Padding="20,8">
+      <DockPanel>
+        <Button x:Name="UpdateDismiss" DockPanel.Dock="Right" Content="Not now" Style="{StaticResource Btn}" Margin="0"/>
+        <Button x:Name="UpdateOpen" DockPanel.Dock="Right" Content="See what's new" Style="{StaticResource BtnAccent}"/>
+        <TextBlock x:Name="UpdateText" Foreground="{DynamicResource Ink}" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
       </DockPanel>
     </Border>
     <ProgressBar x:Name="WorkBar" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Visibility="Hidden" Foreground="{DynamicResource Accent}" Background="Transparent" BorderThickness="0"/>
@@ -3821,6 +4087,31 @@ STYLES
         <CheckBox x:Name="RunAuthorised" Margin="0,10,0,0" Content="I own this application or am authorised to test it now"/>
       </StackPanel>
     </StackPanel></ScrollViewer>
+  </DockPanel>
+</Window>
+'@
+
+$script:UpdateXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Updates" Width="680" Height="540" MinWidth="480" MinHeight="360" WindowStartupLocation="CenterOwner"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <TextBlock x:Name="UpdateTitle" DockPanel.Dock="Top" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/>
+    <TextBlock x:Name="UpdateNote" DockPanel.Dock="Top" Foreground="{DynamicResource Muted}" Margin="0,6,0,12" TextWrapping="Wrap"/>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="UpdateInstall" Content="Update and restart" Style="{StaticResource BtnAccent}" IsEnabled="False"/>
+      <Button x:Name="UpdatePage" Content="Open on GitHub" Style="{StaticResource Btn}"/>
+      <Button x:Name="UpdateClose" Content="Close" Style="{StaticResource Btn}" Margin="0"/>
+    </StackPanel>
+    <CheckBox x:Name="UpdateAuto" DockPanel.Dock="Bottom" Foreground="{DynamicResource Ink}" Margin="0,12,0,0">
+      <TextBlock TextWrapping="Wrap" Text="Install updates automatically when the console starts"/>
+    </CheckBox>
+    <Border BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Background="{DynamicResource Surface}">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14,10"><TextBlock x:Name="UpdateNews" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/></ScrollViewer>
+    </Border>
   </DockPanel>
 </Window>
 '@
@@ -4603,7 +4894,8 @@ function Start-ConsoleRefresh {
     }
     foreach ($k in $queries.Keys) {
         $context = [pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }
-        Start-ConsoleWork -Label $k -Command 'Invoke-NamedQuery' -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $context
+        $command = if ($k -eq 'policyChanges') { 'Invoke-PolicyChangeQuery' } else { 'Invoke-NamedQuery' }
+        Start-ConsoleWork -Label $k -Command $command -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $context
     }
     Set-ConsoleStatus ("Reading the last {0} days. Times are UTC." -f $days)
 }
@@ -5355,6 +5647,63 @@ function Update-TenantPicker {
     } finally { $script:TenantPickerBusy = $false }
 }
 
+# The bar under the header stays until it is dismissed: the status line is overwritten as soon as data loads.
+function Show-UpdateBar {
+    param([string]$Text)
+    $script:Ui.UpdateText.Text = $Text
+    $script:Ui.UpdateBar.Visibility = 'Visible'
+}
+
+function Show-UpdateWindow {
+    $win = New-ConsoleWindow $script:UpdateXaml
+    $x = Get-NamedElements -Window $win -Xaml $script:UpdateXaml
+    $win.Owner = $script:Ui.Window
+    $win.Tag = $x
+    $x.UpdateAuto.IsChecked = [bool](Get-ConsoleSetting)['AutoUpdate']
+    $x.UpdateAuto.Add_Click({ param($s) $on = [bool]$s.IsChecked; Invoke-ConsoleAction 'Automatic updates' { Set-ConsoleSetting -Name 'AutoUpdate' -Value $on } })
+    $x.UpdatePage.Add_Click({ Invoke-ConsoleAction 'Open on GitHub' { Open-Url $script:RepoUrl } })
+    $x.UpdateClose.Add_Click({ param($s) [Windows.Window]::GetWindow($s).Close() })
+    $x.UpdateInstall.Add_Click({ param($s) $w = [Windows.Window]::GetWindow($s); Invoke-ConsoleAction 'Update' { Start-ConsoleUpdate $w } })
+    $block = Get-UpdateBlock
+    if ($block) {
+        $x.UpdateTitle.Text = 'This copy does not update itself'; $x.UpdateNote.Text = $block; $x.UpdateAuto.IsEnabled = $false
+    } else {
+        $x.UpdateTitle.Text = 'Looking for a newer version...'
+        $x.UpdateNote.Text = 'Reading the latest version from GitHub. Nothing about the tenant is sent, and nothing is installed yet.'
+        Start-ConsoleWork -Label 'latest version' -Command 'Get-UpdatePackage' -Arguments @{ ScriptPath = $script:ScriptPath } -Context $x -OnDone { param($out, $err, $c) Show-UpdatePackage -Elements $c -Package @($out)[-1] -Problem $err }
+    }
+    $win.Show()
+}
+
+function Show-UpdatePackage {
+    param([hashtable]$Elements, [object]$Package, [string]$Problem)
+    if ($Problem -or -not $Package) {
+        $Elements.UpdateTitle.Text = 'The latest version could not be read'
+        $Elements.UpdateNote.Text = $Problem
+    } elseif (-not $Package.Changed) {
+        $Elements.UpdateTitle.Text = 'This is the latest version'
+        $Elements.UpdateNote.Text = "The latest version is from $($Package.Date)."
+        $script:Ui.UpdateBar.Visibility = 'Collapsed'
+    } else {
+        $Elements['Package'] = $Package
+        $Elements.UpdateTitle.Text = "A newer version is ready, from $($Package.Date)"
+        $Elements.UpdateNote.Text = "It was downloaded from GitHub, where it passed its checks, and every file matches. $(@($Package.Changed).Count) files are replaced, including any you changed yourself; copies of the earlier ones are kept in $(Join-Path $script:DataRoot 'previous-version'). The console closes and opens again with the same sign-in and tenant."
+        $Elements.UpdateNews.Text = if ($Package.News) { $Package.News } else { 'The changelog names no new entries.' }
+        $Elements.UpdateInstall.IsEnabled = $true
+    }
+}
+
+# Close the console so that its files can be replaced. The update itself happens after the window has gone.
+function Start-ConsoleUpdate {
+    param([object]$Window)
+    $x = $Window.Tag
+    if (@($script:Work | Where-Object { $_.Label -like 'evidence pack*' -or $_.Label -eq 'Run playbook' })) { $x.UpdateNote.Text = 'Wait until the evidence pack or the playbook start has finished, then select Update and restart again.'; return }
+    $others = @(Get-OtherConsole)
+    if ($others) { $x.UpdateNote.Text = "Close the other consoles opened from this folder first ($($others.Count) open), then select Update and restart again."; return }
+    $script:PendingUpdate = $x.Package
+    $script:Ui.Window.Close()
+}
+
 function Show-AddTenantWindow {
     $win = New-ConsoleWindow $script:TenantXaml
     $x = Get-NamedElements -Window $win -Xaml $script:TenantXaml
@@ -5508,9 +5857,20 @@ function Show-Console {
         })
     $win.Add_Closed({ if ($script:Tray) { $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:Tray = $null } })
     $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { Stop-Job -Job $w.Job -ErrorAction SilentlyContinue; Remove-Job -Job $w.Job -Force -ErrorAction SilentlyContinue } })
-    if ($script:UpdateAvailable) { Set-ConsoleStatus "This copy is not the latest version. Get the latest: $script:LatestPage" }
+    $script:Ui.UpdateButton.Add_Click({ Invoke-ConsoleAction 'Updates' { Show-UpdateWindow } })
+    $script:Ui.UpdateOpen.Add_Click({ Invoke-ConsoleAction 'Updates' { Show-UpdateWindow } })
+    $script:Ui.UpdateDismiss.Add_Click({ $script:Ui.UpdateBar.Visibility = 'Collapsed' })
+    if ($script:UpdateAvailable) { Show-UpdateBar 'A newer version of this console is available.' }
+    elseif ($script:UpdatedTo) { $script:Ui.UpdateOpen.Visibility = 'Collapsed'; $script:Ui.UpdateDismiss.Content = 'OK'; Show-UpdateBar "This console was updated to the version of $script:UpdatedTo. CHANGELOG.md in its folder says what changed." }
+    # A console left open for days also hears about a newer version.
+    $updateTimer = New-Object Windows.Threading.DispatcherTimer
+    $updateTimer.Interval = [TimeSpan]::FromHours(4)
+    $updateTimer.Add_Tick({ Start-ConsoleWork -Label 'update check' -Command 'Test-UpdateAvailable' -Arguments @{ ScriptPath = $script:ScriptPath } -OnDone {
+                param($out) if (@($out)[-1] -eq $true) { $script:Ui.UpdateOpen.Visibility = 'Visible'; $script:Ui.UpdateDismiss.Content = 'Not now'; Show-UpdateBar 'A newer version of this console is available.' } } })
+    $updateTimer.Start()
     $null = $win.ShowDialog()
     $timer.Stop()
+    $updateTimer.Stop()
     $runTimer.Stop()
 }
 
@@ -5532,6 +5892,11 @@ if ($RateCard) { $null = Read-RateCard $RateCard }
 $Skip = Resolve-SkipList $Skip
 
 $script:UpdateAvailable = Test-UpdateAvailable
+$script:PendingUpdate = $null
+$script:UpdatedTo = if ("$env:PERCEPTION_UPDATED" -match '^\d{4}-\d\d-\d\d$') { $env:PERCEPTION_UPDATED } else { '' }
+if ($Gui -and $script:UpdateAvailable -and (Invoke-AutomaticUpdate -Parameters $PSBoundParameters)) { return }
+# Consoles opened from this one, for another tenant, were not just updated.
+$env:PERCEPTION_UPDATED = $null
 if ($script:UpdateAvailable) { Write-Host "This copy is not the latest version of the tool. Get the latest: $script:LatestPage" -ForegroundColor Yellow }
 
 $mode = $PSCmdlet.ParameterSetName
@@ -5550,6 +5915,10 @@ $context = Get-MgContext
 if ($mode -eq 'Gui') {
     $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode 'SignIn' -AllowRun:$AllowRun) -Granted @($context.Scopes)
     Show-Console -Context $context
+    if ($script:PendingUpdate) {
+        try { Complete-ConsoleUpdate -Package $script:PendingUpdate -Parameters $PSBoundParameters }
+        catch { [Windows.MessageBox]::Show("$($_.Exception.Message)`n`nStart the console again to go on with the version you have.", 'Microsoft Perception Operation Console', 'OK', 'Warning') | Out-Null }
+    }
     return
 }
 $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode $mode -Skip $Skip -IncludeAudit:($mode -eq 'Collect')) -Granted @($context.Scopes)
