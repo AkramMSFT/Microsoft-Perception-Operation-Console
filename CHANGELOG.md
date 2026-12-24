@@ -11,8 +11,34 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 - A playbook that the Perception MCP server lists with an input that also needs a title, such as a threat intelligence article, can be started by choosing the item from the list.
 - For a playbook only the Defender portal offers, **Start in Defender** opens that playbook there.
 
+### Changes
+
+- A pack is written only to a new or empty folder, so it never lists files of an earlier run as its own.
+- With several tenants, each pack folder starts with a number (`packs/01-contoso`), and `tenants.csv` counts partial sources in their own column.
+- A source cut off by `-MaxSessions`, `-MaxSignInsPerAgent` or the 5,000 messages read per agent run is marked `partial`, and says which limit it reached.
+- The Agents page always covers the last 30 days, whatever period is chosen.
+- Exports of a session's timeline and transcript hold the rows shown, in that order.
+- The confirmation before a run through the Perception MCP server names the account signed in there.
+- Closing the console while a playbook is being started or an evidence pack is saved asks first.
+
 ### Bug fixes
 
+- **Two tenants whose names give the same folder name were collected into one folder**, which mixed their evidence.
+- **Sign-in details and request headers of a session could be shown** in the inputs that the Sessions page reads from the Perception MCP server, and in an input's display name in an evidence pack. They are now masked there too.
+- **Typing `[` in the search of a session window closed the console**, and so did losing the network while it checked a run. An error no longer closes it.
+- **Run playbook... could be started twice** by changing the input while the first start was under way, and a session could be listed under the wrong playbook. The outcome of a start is now also shown when its window has been closed.
+- The Perception MCP server could be read with another account that was signed in on the computer. It now follows the console's account.
+- An evidence pack that took longer than a sign-in lasts could fail part of the way. The sign-in is now renewed while the console works.
+- A transcript was left out of a session's evidence pack without a word when its sign-in had expired.
+- With some Windows regional settings, dates were sent and saved in a form the services do not read.
+- Identities and requests that could not be read were reported as none found.
+- `-AgentName` did not filter the sources that name the agent in a column called Agent.
+- The messages of a transcript with the same time were listed out of order, and **Reload transcript** kept the old rows.
+- A list that is loading, or could not be read, now says so. Before, it looked empty.
+- Playbook counts could stay from the period chosen before.
+- **Details...** on the Approvals page failed for a session that is not in the Sessions list.
+- After a failed sign-in to another tenant, the saved sign-in of the first tenant was not put back.
+- **Update and restart** opens the same tenant again.
 - The notice of a newer version was overwritten in the console's status line as soon as data loaded, and a change to a query alone was not noticed.
 - When Perception did not confirm a start, the console said that no session was started and let you start it again. A session can have been created and billed all the same, so the console now says to check Sessions in the Defender portal first, and starts nothing more from that window.
 - A start that failed because the Perception API was busy or did not answer was sent again, up to five times, and could create more than one session. It is now sent once.

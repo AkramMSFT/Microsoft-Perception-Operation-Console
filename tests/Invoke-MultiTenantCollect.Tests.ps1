@@ -122,3 +122,18 @@ Describe 'Existing packs' {
         { Resolve-PackInput -Paths (Join-Path $TestDrive 'nope') -Names @() -WorkDir $TestDrive } | Should -Throw '*No pack*'
     }
 }
+
+Describe 'Separate evidence' {
+    It 'refuses a folder that holds the packs of an earlier run' {
+        $out = Join-Path $TestDrive 'used'
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $out 'packs\contoso')
+        $message = try { & (Join-Path $PSScriptRoot '..\tools\Invoke-MultiTenantCollect.ps1') -TenantId 'contoso.onmicrosoft.com' -OutDir $out } catch { "$($_.Exception.Message)" }
+        "$message" | Should -BeLike '*is not empty*'
+    }
+    It 'counts a partial source as partial, not as skipped' {
+        $folder = Join-Path $TestDrive 'partial'
+        New-TestPack -Folder $folder -Tenant '33333333-3333-3333-3333-333333333333' -Files @{} -Sources @([pscustomobject]@{ Source = 'a'; Status = 'partial' }, [pscustomobject]@{ Source = 'b'; Status = 'estimate' })
+        $row = ConvertTo-TenantRow (Read-Pack -Folder $folder -Name 'x')
+        $row.SourcesOk, $row.SourcesPartial, $row.SourcesSkipped | Should -Be @(1, 1, 0)
+    }
+}

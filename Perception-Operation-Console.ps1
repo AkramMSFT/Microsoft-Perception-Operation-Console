@@ -39,7 +39,7 @@
   Sign in once with every permission the tool uses. Later runs reuse the saved sign-in.
 
 .PARAMETER Gui
-  Open the desktop console (Windows): Home, Sessions with each session's timeline, tools and evidence pack, and Coverage.
+  Open the desktop console (Windows), with the same data by page: sessions, agents, playbooks, approvals, activity and changes.
   Start-Console.cmd opens it from the extracted folder.
 
 .PARAMETER NoSavedResults
@@ -70,8 +70,8 @@
   One agent, 30 days of hunting and Entra data, 180 days of audit records including its tool runs.
 
 .NOTES
-  Not collected, because no API exposes them: session chat, task steps and approvals, prompt and response text, the Insights
-  dashboards, changes to playbook automation rules, and budgets set on the Cost & usage page. See the README.
+  Not collected, because no API exposes them: the Insights dashboards, changes to playbook automation rules, and budgets set on
+  the Cost & usage page. Agent messages and approvals come only with -Transcript. See the README.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Collect')]
 param(
@@ -142,6 +142,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Dates in filters and files must not follow the Windows region: some write the time with dots, or the year in another calendar.
+[cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
 
 # Dot-sourcing (. .\Perception-Operation-Console.ps1) loads the functions only: no sign-in, no collection. Used by the tests.
 $script:LoadOnly = ($MyInvocation.InvocationName -eq '.')
@@ -325,6 +327,18 @@ function Select-SavedSignInForTenant {
     Move-Item -LiteralPath $script:SavedSignInPath -Destination (Join-Path $folder "mg.authrecord.$savedTenant.json") -Force
     $kept = Join-Path $folder "mg.authrecord.$wanted.json"
     if (Test-Path -LiteralPath $kept) { Move-Item -LiteralPath $kept -Destination $script:SavedSignInPath -Force }
+    [pscustomobject]@{ From = $savedTenant; To = $wanted }
+}
+
+# After a failed sign-in to another tenant, the saved sign-ins go back to where they were.
+function Undo-SavedSignInMove {
+    param([object]$Move)
+    if (-not $Move) { return }
+    $folder = Split-Path -Parent $script:SavedSignInPath
+    $earlier = Join-Path $folder "mg.authrecord.$($Move.From).json"
+    if (-not (Test-Path -LiteralPath $earlier)) { return }
+    if (Test-SavedSignIn) { Move-Item -LiteralPath $script:SavedSignInPath -Destination (Join-Path $folder "mg.authrecord.$($Move.To).json") -Force }
+    Move-Item -LiteralPath $earlier -Destination $script:SavedSignInPath -Force
 }
 
 # A failed, cancelled or interrupted (Ctrl+C) attempt makes the Graph module delete the saved sign-in, so it is put back in finally,
@@ -377,7 +391,14 @@ function New-ConnectSettings {
 function Connect-GraphSession {
     param([hashtable]$Connect, [switch]$DeviceCode, [switch]$Fresh)
     if (-not $Connect.ContainsKey('TenantId')) { $Connect = $Connect + @{ TenantId = (Get-SignInTenant -Fresh:$Fresh) } }
-    Select-SavedSignInForTenant "$($Connect['TenantId'])"
+    $move = Select-SavedSignInForTenant "$($Connect['TenantId'])"
+    $done = $false
+    try { Invoke-GraphSignIn -Connect $Connect -DeviceCode:$DeviceCode -Fresh:$Fresh; $done = $true }
+    finally { if (-not $done) { Undo-SavedSignInMove $move } }
+}
+
+function Invoke-GraphSignIn {
+    param([hashtable]$Connect, [switch]$DeviceCode, [switch]$Fresh)
     $person = Test-SignInPromptPossible
     $viaCode = {
         $c = $Connect.Clone(); $c['UseDeviceCode'] = $true
@@ -424,7 +445,7 @@ function Get-GitBlobId {
 }
 
 function Get-LatestBlobId {
-    param([string]$CopyId, [string]$CacheFile = $script:UpdateCheckFile, [string]$FileName = 'Perception-Operation-Console.ps1')
+    param([string]$CopyId, [string]$CacheFile = $script:UpdateCheckFile)
     $idPattern = '^[0-9a-f]{40}$'
     $known = ''
     if (Test-Path -LiteralPath $CacheFile) {
@@ -440,7 +461,7 @@ function Get-LatestBlobId {
     $latest = $known
     try {
         $tree = Invoke-RestMethod -Uri $script:LatestTree -TimeoutSec 3 -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Perception-Operation-Console' }
-        $id = [string]@($tree.tree | Where-Object { $_.path -eq $FileName })[0].sha
+        $id = [string]@($tree.tree | Where-Object { $_.path -eq 'Perception-Operation-Console.ps1' })[0].sha
         if ($id -match $idPattern) { $latest = $id }
     } catch { Write-Verbose $_.Exception.Message }
     try {
@@ -553,8 +574,9 @@ function Get-UpdatePackage {
     $version = Get-LatestVersion
     $toolFolder = Split-Path -Parent $ScriptPath
     $changed = @($version.Files | Where-Object { $mine = Join-Path $toolFolder $_.Path; -not (Test-Path -LiteralPath $mine) -or -not (Test-FileVersion -Path $mine -Id $_.Id) })
-    $folder = Join-Path (Join-Path $script:DataRoot 'update') $version.Commit
-    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    $staging = Join-Path $script:DataRoot 'update'
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    $folder = Join-Path $staging $version.Commit
     $null = New-Item -ItemType Directory -Force -Path $folder
     $zip = Join-Path $folder 'version.zip'
     Invoke-WebRequest -Uri "$script:RepoUrl/archive/$($version.Commit).zip" -OutFile $zip -TimeoutSec 60 -Headers @{ 'User-Agent' = 'Perception-Operation-Console' }
@@ -596,10 +618,13 @@ function Install-UpdatePackage {
         }
     } catch {
         $reason = $_.Exception.Message
+        $left = [Collections.Generic.List[string]]::new()
         foreach ($path in $written) {
             $mine = Join-Path $toolFolder $path; $copy = Join-Path $backup $path
-            try { if (Test-Path -LiteralPath $copy) { [IO.File]::Copy($copy, $mine, $true) } elseif (Test-Path -LiteralPath $mine) { [IO.File]::Delete($mine) } } catch { Write-Verbose $_.Exception.Message }
+            try { if (Test-Path -LiteralPath $copy) { [IO.File]::Copy($copy, $mine, $true) } elseif (Test-Path -LiteralPath $mine) { [IO.File]::Delete($mine) } }
+            catch { if (-not (Test-Path -LiteralPath $copy) -or -not (Test-Path -LiteralPath $mine) -or (Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $mine).Hash) { $left.Add($path) } }
         }
+        if ($left.Count) { throw "The update could not be installed: $reason These files could not be put back; copy them from ${backup}: $($left -join ', ')" }
         throw "The update could not be installed, and the earlier files were put back: $reason"
     }
 }
@@ -612,7 +637,13 @@ function Get-OtherConsole {
     $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
     $own = [Collections.Generic.HashSet[int]]::new(); $id = $PID
     while ($id -and $byId.ContainsKey([int]$id) -and $own.Add([int]$id)) { $id = $byId[[int]$id].ParentProcessId }
-    @($all | Where-Object { $_.Name -eq 'pwsh.exe' -and "$($_.CommandLine)".IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and "$($_.CommandLine)" -match '\s-Gui\b' -and -not $own.Contains([int]$_.ProcessId) })
+    # A console started with a relative path does not say which folder it runs from, so it counts.
+    $name = [regex]::Escape((Split-Path -Leaf $ScriptPath))
+    @($all | Where-Object {
+            $line = "$($_.CommandLine)"
+            $_.Name -eq 'pwsh.exe' -and $line -match '\s-Gui\b' -and -not $own.Contains([int]$_.ProcessId) -and
+            ($line.IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $line -match "(?i)(^|[\s`"'])(\.{1,2}[\\/][^`"':]*)?$name")
+        })
 }
 
 function Get-RestartArgument {
@@ -627,6 +658,7 @@ function Get-RestartArgument {
 function Complete-ConsoleUpdate {
     param([object]$Package, [Collections.IDictionary]$Parameters, [string]$ScriptPath = $script:ScriptPath)
     Install-UpdatePackage -Package $Package -ScriptPath $ScriptPath
+    Remove-Item -LiteralPath (Join-Path $script:DataRoot 'update') -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "Updated to the version of $($Package.Date). The files it replaced are in $(Join-Path $script:DataRoot 'previous-version')." -ForegroundColor Green
     $env:PERCEPTION_UPDATED = $Package.Date
     try { & (Get-Process -Id $PID).Path -NoProfile -STA -File $ScriptPath @(Get-RestartArgument $Parameters) | Out-Host }
@@ -674,14 +706,18 @@ function Format-GraphError {
 
 # A Graph call, retried on throttling (429) and transient 5xx with the service's delay. The console's background work has no
 # Graph module session, so it is given the signed-in user's token and calls Graph directly.
+# The console's background work gets its Graph token from the window, which renews it there while the work runs.
+function Get-BackgroundToken { if ($script:TokenBox) { "$($script:TokenBox.Token)" } else { "$script:AccessToken" } }
+
 function Invoke-Graph {
     param([string]$Method = 'GET', [string]$Uri, [object]$Body, [switch]$Once)
     $call = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject' }
     if ($null -ne $Body) { $call['Body'] = ($Body | ConvertTo-Json -Depth 8); $call['ContentType'] = 'application/json' }
     for ($attempt = 1; ; $attempt++) {
         try {
-            if ($script:AccessToken) {
-                $rest = @{ Method = $Method; Uri = $Uri; Headers = @{ Authorization = "Bearer $($script:AccessToken)" }; TimeoutSec = 300 }
+            $bearer = Get-BackgroundToken
+            if ($bearer) {
+                $rest = @{ Method = $Method; Uri = $Uri; Headers = @{ Authorization = "Bearer $bearer" }; TimeoutSec = 300 }
                 if ($call.ContainsKey('Body')) { $rest['Body'] = $call['Body']; $rest['ContentType'] = 'application/json' }
                 return Invoke-RestMethod @rest
             }
@@ -850,8 +886,9 @@ function Get-OutputExtension {
 function Save-SessionOutput {
     param([string]$Uri, [string]$Folder, [string]$BaseName)
     $null = New-Item -ItemType Directory -Force -Path $Folder
-    if ($script:AccessToken) {
-        $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers @{ Authorization = "Bearer $($script:AccessToken)" } -TimeoutSec 300
+    $bearer = Get-BackgroundToken
+    if ($bearer) {
+        $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers @{ Authorization = "Bearer $bearer" } -TimeoutSec 300
         $type = ("$($response.Headers['Content-Type'])" -split ';')[0].Trim()
         $bytes = [byte[]]$response.RawContentStream.ToArray()
     } else {
@@ -928,8 +965,9 @@ $script:CredentialPattern = '(?i)(password|passwd|pwd|secret|token|api[-_ ]?key|
 function Format-SessionInput {
     param([object[]]$Inputs)
     @($Inputs | Where-Object { $null -ne $_ } | ForEach-Object {
-        $value = if ($script:MaskedInputKinds -contains "$($_.kind)" -or "$($_.value)" -match $script:CredentialPattern) { '[masked]' } else { "$($_.value)" }
-        if ($_.displayName) { "$($_.kind)=$value ($($_.displayName))" } else { "$($_.kind)=$value" }
+        # The display name can repeat the value, so it is left out as well.
+        if ($script:MaskedInputKinds -contains "$($_.kind)" -or "$($_.displayName) $($_.value)" -match $script:CredentialPattern) { "$($_.kind)=[masked]" }
+        elseif ($_.displayName) { "$($_.kind)=$($_.value) ($($_.displayName))" } else { "$($_.kind)=$($_.value)" }
     }) -join '; '
 }
 
@@ -1158,7 +1196,7 @@ function Invoke-AuditSearch {
             AuditData         = ($d | ConvertTo-Json -Compress -Depth 10)
         }
     }
-    [pscustomobject]@{ Rows = @($rows | Sort-Object CreatedDateTime); Note = $note; QueryId = $created.id }
+    [pscustomobject]@{ Rows = @($rows | Sort-Object CreatedDateTime); Note = $note }
 }
 
 # Without a date filter the sessions API returns only sessions updated in the last 7 days, and a filter that starts 30 days
@@ -1261,9 +1299,18 @@ function Test-InWindow {
     $t -ge $Start.ToUniversalTime() -and $t -le $End.ToUniversalTime()
 }
 
+# Whether a row is about this agent. A row that names no agent is kept.
+function Test-RowOfAgent {
+    param([object]$Row, [string]$Name)
+    $column = @('AgentName', 'Agent' | Where-Object { $Row.PSObject.Properties[$_] }) | Select-Object -First 1
+    -not $column -or "$($Row.$column)" -eq $Name
+}
+
 function New-PackFolder {
     param([string]$Requested, [string]$Name)
     $folder = if ($Requested) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Requested) } else { Join-Path (Join-Path $script:DataRoot 'packs') $Name }
+    # Files of an earlier run would be hashed into this pack's manifest as if this run had collected them.
+    if ((Test-Path -LiteralPath $folder) -and (Get-ChildItem -LiteralPath $folder -Force | Select-Object -First 1)) { throw "The folder $folder is not empty. Choose a new or empty folder, so the pack holds only what this run collects." }
     $null = New-Item -ItemType Directory -Force -Path $folder
     $folder
 }
@@ -1278,7 +1325,7 @@ function Invoke-Collect {
     $agents = @()
 
     if ($Skip -notcontains 'Hunting') {
-        $agentFilter = if ($AgentName) { { -not ($_.PSObject.Properties['AgentName']) -or $_.AgentName -eq $AgentName } } else { $null }
+        $agentFilter = if ($AgentName) { { Test-RowOfAgent -Row $_ -Name $AgentName } } else { $null }
         foreach ($name in $script:CollectQueries) {
             $params = @{}
             if ($AgentName) { $params['agentName'] = $AgentName }
@@ -1298,11 +1345,13 @@ function Invoke-Collect {
         }
     } elseif ($Skip -notcontains 'Sessions') {
         $started = Get-Date
-        $listed = $false
+        $listed = $false; $capNote = ''
         $errors = @(); $sessionRows = @(); $runRows = @(); $outputRows = @()
         $agentAppIds = @($agents | Where-Object { $_.EntraAgentID } | ForEach-Object { "$($_.EntraAgentID)" })
         try {
-            $sessions = @(Get-PerceptionSessionList -Start $now.AddDays(-$Days) -End $now | Sort-Object { [datetime]$_.createdDateTime } -Descending | Select-Object -First $MaxSessions)
+            $all = @(Get-PerceptionSessionList -Start $now.AddDays(-$Days) -End $now | Sort-Object { [datetime]$_.createdDateTime } -Descending)
+            $sessions = @($all | Select-Object -First $MaxSessions)
+            if ($all.Count -gt $sessions.Count) { $capNote = "The newest $($sessions.Count) of $($all.Count) sessions; -MaxSessions sets the limit." }
             $listed = $true
             foreach ($s in $sessions) {
                 $detail = Get-SessionDetail -SessionRecord $s -Download:$DownloadOutputs -Folder (Join-Path $script:PackDir 'session-outputs')
@@ -1312,20 +1361,20 @@ function Invoke-Collect {
             }
         } catch { $errors += $_.Exception.Message }
         $request = 'GET /beta/security/agenticSecurity/sessions, agentRuns, inputs, outputs'
-        Write-Source -Source 'Perception: sessions' -File 'perception-sessions.csv' -Rows $sessionRows -Started $started -Request $request -ErrorText ($errors -join ' | ')
+        Write-Source -Source 'Perception: sessions' -File 'perception-sessions.csv' -Rows $sessionRows -Started $started -Request $request -ErrorText ((@($errors) + $capNote | Where-Object { $_ }) -join ' | ') -Status $(if (-not $errors -and $capNote) { 'partial' })
         if (-not $listed) {
             foreach ($name in 'Perception: agent runs', 'Perception: session outputs', 'Consumption: agent outcomes') {
                 Write-Source -Source $name -File '' -Rows @() -Started (Get-Date) -Request $request -ErrorText 'Needs the session list, which could not be read.' -Status 'skipped'
             }
         } else {
-            Write-Source -Source 'Perception: agent runs' -File 'perception-agent-runs.csv' -Rows $runRows -Started $started -Request $request
-            Write-Source -Source 'Perception: session outputs' -File 'perception-session-outputs.csv' -Rows $outputRows -Started $started -Request $request
+            Write-Source -Source 'Perception: agent runs' -File 'perception-agent-runs.csv' -Rows $runRows -Started $started -Request $request -ErrorText $capNote -Status $(if ($capNote) { 'partial' })
+            Write-Source -Source 'Perception: session outputs' -File 'perception-session-outputs.csv' -Rows $outputRows -Started $started -Request $request -ErrorText $capNote -Status $(if ($capNote) { 'partial' })
             $started = Get-Date
             $request = 'Succeeded agent runs from the sessions API, one outcome each'
             try {
                 $outcomes = @(Get-OutcomeRows -Runs $runRows -Card $card)
-                $note = if ($card) { 'Estimated from your rate card; the Cost & usage page in the Defender portal is the record of actual spend.' } else { '' }
-                Write-Source -Source 'Consumption: agent outcomes' -File 'consumption-agent-outcomes.csv' -Rows $outcomes -Started $started -Request $request -ErrorText $note -Status $(if ($card) { 'estimate' })
+                $note = (@($capNote) + $(if ($card) { 'Estimated from your rate card; the Cost & usage page in the Defender portal is the record of actual spend.' }) | Where-Object { $_ }) -join ' '
+                Write-Source -Source 'Consumption: agent outcomes' -File 'consumption-agent-outcomes.csv' -Rows $outcomes -Started $started -Request $request -ErrorText $note -Status $(if ($capNote) { 'partial' } elseif ($card) { 'estimate' })
             } catch { Write-Source -Source 'Consumption: agent outcomes' -File '' -Rows @() -Started $started -Request $request -ErrorText $_.Exception.Message }
         }
     }
@@ -1333,14 +1382,23 @@ function Invoke-Collect {
     if ($Skip -notcontains 'Identities' -and $agents) {
         $started = Get-Date
         $rows = @($agents | ForEach-Object { Get-AgentIdentityRow $_ })
-        Write-Source -Source 'Entra: identities' -File 'entra-identities.csv' -Rows $rows -Started $started -Request 'GET /beta/servicePrincipals, owners, sponsors; /beta/users, sponsors'
+        $errors = @($rows | Where-Object Errors | ForEach-Object { "$($_.AgentName): $($_.Errors)" })
+        $read = @($rows | Where-Object { $_.IdentityObjectId -or $_.AgentUserUpn }).Count
+        Write-Source -Source 'Entra: identities' -File 'entra-identities.csv' -Rows $rows -Started $started -Request 'GET /beta/servicePrincipals, owners, sponsors; /beta/users, sponsors' -ErrorText ($errors -join ' | ') -Status $(if ($errors -and $read) { 'partial' })
     }
 
     if ($Skip -notcontains 'SignIns' -and $agents) {
         $started = Get-Date
-        $errors = @(); $rows = @()
-        foreach ($a in $agents) { try { $rows += @(Get-AgentSignInRows -Agent $a -Since $since -Max $MaxSignInsPerAgent) } catch { $errors += "$($a.AgentName): $($_.Exception.Message)" } }
-        Write-Source -Source 'Entra: sign-ins' -File 'entra-signins.csv' -Rows @($rows | Sort-Object CreatedDateTime) -Started $started -Request "GET /beta/auditLogs/signIns since $since" -ErrorText ($errors -join ' | ')
+        $errors = @(); $capped = @()
+        $rows = [Collections.Generic.List[object]]::new()
+        foreach ($a in $agents) {
+            $before = $rows.Count
+            # Added as they come, so a failed second read does not lose the first.
+            try { Get-AgentSignInRows -Agent $a -Since $since -Max $MaxSignInsPerAgent | ForEach-Object { $rows.Add($_) } } catch { $errors += "$($a.AgentName): $($_.Exception.Message)" }
+            if (@($rows | Select-Object -Skip $before | Group-Object SignInAs | Where-Object Count -GE $MaxSignInsPerAgent).Count) { $capped += $a.AgentName }
+        }
+        if ($capped) { $capped = "Only the newest sign-ins of $($capped -join ', ') were read; -MaxSignInsPerAgent sets the limit." }
+        Write-Source -Source 'Entra: sign-ins' -File 'entra-signins.csv' -Rows @($rows | Sort-Object CreatedDateTime) -Started $started -Request "GET /beta/auditLogs/signIns since $since" -ErrorText ((@($errors) + $capped | Where-Object { $_ }) -join ' | ') -Status $(if (-not $errors -and $capped) { 'partial' })
     }
 
     if ($Skip -notcontains 'DirectoryAudits' -and $agents) {
@@ -1419,8 +1477,7 @@ function Invoke-SessionCollect {
         if ($times) { $window = [pscustomobject]@{ Start = ($times | Measure-Object -Minimum).Minimum.AddMinutes(-5); End = ($times | Measure-Object -Maximum).Maximum.AddMinutes(5); Days = $days } }
     }
     if ($window) {
-        $s = $window.Start; $e = $window.End
-        $null = Invoke-HuntingSource -Name 'perception-agent-policy-changes' -Days $days -Filter { Test-InWindow -Value $_.Timestamp -Start $s -End $e }.GetNewClosure()
+        $null = Invoke-HuntingSource -Name 'perception-agent-policy-changes' -Days $days -Filter { Test-InWindow -Value $_.Timestamp -Start $window.Start -End $window.End }
     } else {
         Write-Source -Source 'Hunting: perception-agent-policy-changes' -File '' -Rows @() -Started (Get-Date) -Request 'runHuntingQuery perception-agent-policy-changes.kql' -ErrorText 'No session record or trail gave the time the session ran.' -Status 'skipped'
     }
@@ -1555,7 +1612,7 @@ function Get-DelegatedToken {
     $app = $script:MsalApps[$key]
     $scopes = [string[]]@($Scope)
     $accounts = @($app.GetAccountsAsync().GetAwaiter().GetResult())
-    $account = @($accounts | Where-Object { $LoginHint -and $_.Username -eq $LoginHint }) + $accounts | Select-Object -First 1
+    $account = @($accounts | Where-Object { -not $LoginHint -or $_.Username -eq $LoginHint }) | Select-Object -First 1
     if ($account) {
         try { return $app.AcquireTokenSilent($scopes, $account).ExecuteAsync().GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
     }
@@ -1569,6 +1626,9 @@ function Get-DelegatedToken {
 function Get-PerceptionMcpToken {
     param([string]$Tenant = 'organizations', [string]$Client = $script:GraphCliClientId, [string]$LoginHint, [int]$TimeoutMinutes = 5)
     if ($script:McpAccessToken) { return $script:McpAccessToken }
+    # A renewal in the middle of a run asks for the same tenant, app and account as the first sign-in.
+    if ($PSBoundParameters.ContainsKey('Tenant')) { $script:McpSignIn = @{ Tenant = $Tenant; Client = $Client; LoginHint = $LoginHint } }
+    elseif ($script:McpSignIn) { $Tenant = $script:McpSignIn.Tenant; $Client = $script:McpSignIn.Client; $LoginHint = $script:McpSignIn.LoginHint }
     if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { return $script:McpToken.AccessToken }
     try { $result = Get-DelegatedToken -Scope $script:McpScope -Tenant $Tenant -Client $Client -LoginHint $LoginHint -TimeoutMinutes $TimeoutMinutes }
     catch { throw (Get-McpSignInHelp "$($_.Exception.Message)") }
@@ -1774,6 +1834,14 @@ function Get-PlaybookTitle {
     $words.Substring(0, 1).ToUpperInvariant() + $words.Substring(1)
 }
 
+# A time from the MCP server as UTC text. JSON parsing has already turned most of them into dates; the text of one has no zone.
+function ConvertFrom-McpTime {
+    param([object]$Value)
+    if (-not "$Value") { return '' }
+    if ($Value -is [datetime] -or $Value -is [datetimeoffset]) { return ConvertTo-UtcText $Value }
+    try { ConvertTo-UtcText ([datetimeoffset]::Parse("$Value", [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)) } catch { "$Value" }
+}
+
 function ConvertTo-McpSessionRow {
     param([object]$Session)
     $tags = @($Session.tags | ForEach-Object { "$_" })
@@ -1785,7 +1853,7 @@ function ConvertTo-McpSessionRow {
         StartedHow  = if ($method) { "$method" } else { 'Not recorded' }
         Status      = (@("$($Session.status)", "$($Session.statusDetail)") | Where-Object { $_ }) -join ', '
         Inputs      = Format-McpSessionInput -Session $Session -Tags $tags
-        Created     = if ($Session.createdAt) { ConvertTo-UtcText ([datetimeoffset]::Parse("$($Session.createdAt)", [Globalization.CultureInfo]::InvariantCulture)) } else { '' }
+        Created     = ConvertFrom-McpTime $Session.createdAt
         SessionName = "$($Session.displayName)"
     }
 }
@@ -1794,11 +1862,14 @@ function ConvertTo-McpSessionRow {
 # it is then only in an "input:" tag, and the CVEs it names only in the session's name.
 function Format-McpSessionInput {
     param([object]$Session, [string[]]$Tags)
-    $typed = @($Session.inputs | Where-Object { $_ } | ForEach-Object { if ("$($_.displayName)") { "$($_.displayName)" } elseif ("$($_.type)$($_.value)") { "$($_.type): $($_.value)" } } | Where-Object { $_ })
+    $typed = @($Session.inputs | Where-Object { $_ } | ForEach-Object {
+            if ($script:MaskedInputKinds -contains "$($_.type)" -or "$($_.displayName) $($_.value)" -match $script:CredentialPattern) { "$($_.type): [masked]" }
+            elseif ("$($_.displayName)") { "$($_.displayName)" } elseif ("$($_.type)$($_.value)") { "$($_.type): $($_.value)" } })
     if ($typed) { return ($typed -join '; ') }
     $tagged = @($Tags | Where-Object { $_ -like 'input:*' } | ForEach-Object {
             $name, $value = $_.Substring(6) -split '=', 2
-            '{0}: {1}' -f (($name -replace '-', ' ').Substring(0, 1).ToUpperInvariant() + ($name -replace '-', ' ').Substring(1)), ("$value" -replace '^synthetic:', '' -replace '-', ' ')
+            $value = if ($script:MaskedInputKinds -contains ($name -replace '-') -or "$value" -match $script:CredentialPattern) { '[masked]' } else { "$value" -replace '^synthetic:', '' -replace '-', ' ' }
+            '{0}: {1}' -f (($name -replace '-', ' ').Substring(0, 1).ToUpperInvariant() + ($name -replace '-', ' ').Substring(1)), $value
         })
     $cves = @([regex]::Matches("$($Session.displayName)", 'CVE-\d{4}-\d{4,}') | ForEach-Object Value | Select-Object -Unique)
     if ($cves) { $tagged += 'CVEs: ' + ($cves -join ', ') }
@@ -1843,7 +1914,7 @@ function Get-PlaybookData {
         $older = $false
         foreach ($s in @($page.value)) {
             if (-not $s) { continue }
-            if ($s.createdAt -and [datetimeoffset]::Parse("$($s.createdAt)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime -lt $since) { $older = $true; continue }
+            if ($s.createdAt -and ([datetime](ConvertFrom-McpTime $s.createdAt)).ToUniversalTime() -lt $since) { $older = $true; continue }
             $sessions.Add((ConvertTo-McpSessionRow $s))
         }
         $token = if ($page.PSObject.Properties['continuationToken']) { [string]$page.continuationToken } else { '' }
@@ -2271,11 +2342,10 @@ function Read-RunList {
 
 function ConvertTo-RunRecord {
     param([object]$Run)
-    $started = $Run.StartedUtc
-    if ($started -is [datetime]) { $started = $started.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $time = { param($t) if ($t -is [datetime]) { $t.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$t" } }
     [pscustomobject]@{
-        StartedUtc = "$started"; Playbook = "$($Run.Playbook)"; Input = "$($Run.Input)"; Status = "$($Run.Status)"; Detail = "$($Run.Detail)"
-        Outputs = "$($Run.Outputs)"; FinishedUtc = "$($Run.FinishedUtc)"; SessionId = "$($Run.SessionId)".ToLowerInvariant(); TenantId = "$($Run.TenantId)".ToLowerInvariant()
+        StartedUtc = (& $time $Run.StartedUtc); Playbook = "$($Run.Playbook)"; Input = "$($Run.Input)"; Status = "$($Run.Status)"; Detail = "$($Run.Detail)"
+        Outputs = "$($Run.Outputs)"; FinishedUtc = (& $time $Run.FinishedUtc); SessionId = "$($Run.SessionId)".ToLowerInvariant(); TenantId = "$($Run.TenantId)".ToLowerInvariant()
     }
 }
 
@@ -2390,18 +2460,24 @@ function ConvertTo-MessageText {
 
 # One transcript message as a row. Tool requests read "[Tool Call] name(arguments)" and tool outputs "[Tool Result] name: output",
 # so the tool's name is lifted into its own column. Message times come with the server's offset and are written as UTC.
+# Messages in the order they were sent: the sequence number is text, and decides between messages of the same millisecond.
+$script:MessageOrder = @('Timestamp', { $n = 0L; $null = [long]::TryParse("$($_.Sequence)", [ref]$n); $n })
+$script:MaxMessagesPerRun = 5000
+
+# What a transcript leaves out, when an agent run has more messages than are read.
+function Get-TranscriptNote {
+    param([object[]]$Rows)
+    if (@($Rows | Where-Object { $_ } | Group-Object RunId | Where-Object Count -GE $script:MaxMessagesPerRun).Count) { 'Only the first {0:N0} messages of each agent run are read, and at least one run has reached that.' -f $script:MaxMessagesPerRun } else { '' }
+}
+
 function ConvertTo-TranscriptRow {
     param([object]$Message, [string]$Agent, [string]$RunId)
     $content = ConvertTo-MessageText $Message.content
     $tool = ''
     if ($content -match '^\[Tool Call\]\s+([^\s(]+)\(') { $tool = $Matches[1] }
     elseif ($content -match '^\[Tool Result\]\s+([^:\s]+):') { $tool = $Matches[1] }
-    $when = $Message.timestamp
-    $time = if ($when -is [datetime] -or $when -is [datetimeoffset]) { ConvertTo-UtcText $when }
-            elseif ("$when") { try { ConvertTo-UtcText ([datetimeoffset]::Parse("$when", [Globalization.CultureInfo]::InvariantCulture)) } catch { "$when" } }
-            else { '' }
     [pscustomobject][ordered]@{
-        Timestamp = $time
+        Timestamp = ConvertFrom-McpTime $Message.timestamp
         Agent     = $Agent
         Role      = "$($Message.role)"
         Type      = "$($Message.type)"
@@ -2487,12 +2563,18 @@ function Format-WaitTime {
 function Get-PendingApprovals {
     param([int]$MaxSessions = 50, [datetime]$Now = (Get-Date).ToUniversalTime())
     $sessions = @(Get-McpPaged -Name 'list_sessions' -Arguments @{ pageSize = 50; filter = "statusDetail eq 'waitingForInput'" } -Max $MaxSessions)
+    $note = ''
     # The one that waited longest matters most, and can be older than the sessions the MCP server lists.
-    try { $sessions += @(Get-OlderSession -Since $Now.AddDays(-30) -Known @($sessions.id) | Where-Object { "$($_.statusDetail)" -eq 'waitingForInput' }) } catch { Write-Verbose $_.Exception.Message }
-    if (-not $sessions) { return @() }
+    try { $sessions += @(Get-OlderSession -Since $Now.AddDays(-30) -Known @($sessions.id) | Where-Object { "$($_.statusDetail)" -eq 'waitingForInput' }) } catch { $note = "Requests in sessions older than 7 days could not be read: $($_.Exception.Message)" }
+    $rows = @(if ($sessions) { Get-ApprovalRows -Sessions $sessions -Now $Now })
+    [pscustomobject]@{ Rows = $rows; Note = $note }
+}
+
+function Get-ApprovalRows {
+    param([object[]]$Sessions, [datetime]$Now)
     $names = @{}
     try { foreach ($p in @((Invoke-McpTool -Name 'list_playbooks').value | Where-Object { $_ })) { $names["$($p.uniqueName)"] = "$($p.displayName)" } } catch { Write-Verbose $_.Exception.Message }
-    foreach ($s in $sessions) {
+    foreach ($s in $Sessions) {
         $session = ConvertTo-McpSessionRow $s
         $playbook = Get-PlaybookTitle -Key $session.PlaybookKey -Names $names
         $runs = @(Get-McpPaged -Name 'list_agent_runs' -Arguments @{ sessionId = "$($s.id)" })
@@ -2501,11 +2583,11 @@ function Get-PendingApprovals {
         $found = [Collections.Generic.List[object]]::new()
         foreach ($run in $waiting) {
             $agent = if ($run.agent) { Get-AgentDisplayName "$($run.agent.displayName)" } else { '' }
-            $rows = @(Get-McpPaged -Name 'get_agent_run_messages' -Arguments @{ sessionId = "$($s.id)"; agentRunId = "$($run.id)"; pageSize = 200 } -Max 1000 | ForEach-Object { ConvertTo-TranscriptRow -Message $_ -Agent $agent -RunId "$($run.id)" } | Sort-Object Timestamp, Sequence)
+            $rows = @(Get-McpPaged -Name 'get_agent_run_messages' -Arguments @{ sessionId = "$($s.id)"; agentRunId = "$($run.id)"; pageSize = 200 } -Max 1000 | ForEach-Object { ConvertTo-TranscriptRow -Message $_ -Agent $agent -RunId "$($run.id)" } | Sort-Object $script:MessageOrder)
             foreach ($a in @(Get-TranscriptApproval -Rows $rows | Where-Object { -not $_.DecidedAt })) { $found.Add($a) }
         }
         if (-not $found.Count) {
-            $found.Add([pscustomobject]@{ RequestedAt = "$($s.updatedAt)"; Agent = (@($waiting | ForEach-Object { if ($_.agent) { Get-AgentDisplayName "$($_.agent.displayName)" } }) -join ', '); Kind = 'waiting for input'; Request = 'The session waits for input that its transcript does not show as an approval request: open it in Defender.'; InteractionId = ''; Content = '' })
+            $found.Add([pscustomobject]@{ RequestedAt = ConvertFrom-McpTime $s.updatedAt; Agent = (@($waiting | ForEach-Object { if ($_.agent) { Get-AgentDisplayName "$($_.agent.displayName)" } }) -join ', '); Kind = 'waiting for input'; Request = 'The session waits for input that its transcript does not show as an approval request: open it in Defender.'; InteractionId = ''; Content = '' })
         }
         foreach ($a in $found) {
             $minutes = ''
@@ -2518,7 +2600,7 @@ function Get-PendingApprovals {
                 Playbook      = $playbook
                 Session       = $session.SessionName
                 Inputs        = $session.Inputs
-                RequestedAt   = $(if ("$($a.RequestedAt)") { try { ConvertTo-UtcText ([datetimeoffset]::Parse("$($a.RequestedAt)", [Globalization.CultureInfo]::InvariantCulture)) } catch { "$($a.RequestedAt)" } } else { '' })
+                RequestedAt   = ConvertFrom-McpTime $a.RequestedAt
                 WaitedMinutes = $minutes
                 SessionId     = $session.SessionId
                 InteractionId = "$($a.InteractionId)"
@@ -2530,7 +2612,7 @@ function Get-PendingApprovals {
 
 # The whole transcript of a session: every message of every agent run, oldest first.
 function Get-SessionTranscript {
-    param([string]$SessionId, [int]$MaxMessagesPerRun = 5000)
+    param([string]$SessionId, [int]$MaxMessagesPerRun = $script:MaxMessagesPerRun)
     $runs = @(Get-McpPaged -Name 'list_agent_runs' -Arguments @{ sessionId = $SessionId })
     $rows = foreach ($run in $runs) {
         $agent = if ($run.agent) { Get-AgentDisplayName "$($run.agent.displayName)" } else { '' }
@@ -2538,13 +2620,14 @@ function Get-SessionTranscript {
             ConvertTo-TranscriptRow -Message $m -Agent $agent -RunId "$($run.id)"
         }
     }
-    @($rows | Sort-Object Timestamp, Sequence)
+    @($rows | Sort-Object $script:MessageOrder)
 }
 
 # A token for the transcript, as data the console can keep and hand to its background work.
 function Get-McpTokenInfo {
-    param([string]$Tenant, [string]$LoginHint)
-    $null = Get-PerceptionMcpToken -Tenant $Tenant -LoginHint $LoginHint
+    param([string]$Tenant, [string]$LoginHint, [string]$Client)
+    if (-not $Client) { $Client = $script:GraphCliClientId }
+    $null = Get-PerceptionMcpToken -Tenant $Tenant -Client $Client -LoginHint $LoginHint
     $script:McpToken
 }
 
@@ -2555,7 +2638,7 @@ function Write-TranscriptSources {
     $request = 'Perception MCP server: list_agent_runs, get_agent_run_messages'
     try {
         $rows = @(Get-SessionTranscript -SessionId $SessionId)
-        Write-Source -Source 'Perception MCP: transcript' -File 'perception-transcript.csv' -Rows $rows -Started $started -Request $request
+        Write-Source -Source 'Perception MCP: transcript' -File 'perception-transcript.csv' -Rows $rows -Started $started -Request $request -ErrorText (Get-TranscriptNote $rows) -Status $(if (Get-TranscriptNote $rows) { 'partial' })
         $approvals = @(Get-TranscriptApproval -Rows $rows)
         Write-Source -Source 'Perception MCP: approvals' -File 'perception-approvals.csv' -Rows $approvals -Started $started -Request 'Approval requests and replies read from the transcript' -Status $(if ($approvals.Count) { 'ok' } else { 'skipped' }) -ErrorText $(if ($approvals.Count) { '' } else { 'The transcript holds no approval request.' })
     } catch { Write-Source -Source 'Perception MCP: transcript' -File '' -Rows @() -Started $started -Request $request -ErrorText "$($_.Exception.Message)" }
@@ -2657,7 +2740,8 @@ function Get-DirectoryObjectName {
             $found["$($o.id)".ToLowerInvariant()] = [pscustomobject]@{ Name = "$($o.displayName)"; Type = $type }
         }
     }
-    $roles = @(Get-GraphAll "$script:GraphV1/roleManagement/directory/roleDefinitions?`$select=id,displayName,templateId")
+    # Reading roles needs a directory role that the rest does not.
+    $roles = @(try { Get-GraphAll "$script:GraphV1/roleManagement/directory/roleDefinitions?`$select=id,displayName,templateId" } catch { Write-Verbose $_.Exception.Message })
     foreach ($r in $roles) {
         foreach ($id in @("$($r.id)", "$($r.templateId)") | Where-Object { $_ }) {
             $k = $id.ToLowerInvariant()
@@ -2802,7 +2886,6 @@ function Add-WorkItemName {
                 $row.Detail = switch ("$($row.ItemType)") {
                     'Alert' { "$($b.severity) severity, $($b.serviceSource)" }
                     'Incident' { "$($b.severity) severity, $($b.status)" }
-                    'User' { "$($b.userPrincipalName)" }
                     default { '' }
                 }
             }
@@ -3023,14 +3106,20 @@ function Get-SessionRecordRows {
     if ($reason) { return @([pscustomobject]@{ Field = 'Session record'; Value = $reason }) }
     $record = Invoke-Graph -Uri "$script:GraphBeta/security/agenticSecurity/sessions/$SessionId"
     $detail = Get-SessionDetail -SessionRecord $record
-    foreach ($p in $detail.Row.PSObject.Properties) { [pscustomobject]@{ Field = $p.Name; Value = "$($p.Value)" } }
+    foreach ($p in (ConvertTo-FlatRow $detail.Row).PSObject.Properties) { [pscustomobject]@{ Field = $p.Name; Value = "$($p.Value)" } }
     foreach ($r in $detail.Runs) { [pscustomobject]@{ Field = "Agent run: $($r.AgentName)"; Value = "$($r.Status) $($r.StatusDetail), $($r.DurationMs) ms" } }
+    foreach ($e in $detail.Errors) { [pscustomobject]@{ Field = 'Not read'; Value = $e } }
 }
 
 # An evidence pack made from the console: the same collection the command line runs.
 function Invoke-ConsolePack {
-    param([string]$Mode, [string]$SessionId, [int]$Days = 7, [string]$Folder)
-    $withTranscript = [bool]$script:McpAccessToken
+    param([string]$Mode, [string]$SessionId, [int]$Days = 7, [string]$Folder, [switch]$Transcript, [hashtable]$SignIn)
+    # A transcript the window has loaded belongs in the pack, also when that sign-in has ended since.
+    $notSignedIn = ''
+    if ($Transcript -and -not $script:McpAccessToken) {
+        try { $null = Get-McpTokenInfo @SignIn } catch { $notSignedIn = "$($_.Exception.Message)" }
+    }
+    $withTranscript = [bool]($script:McpAccessToken -or $script:McpToken)
     $script:Sources = New-Object 'System.Collections.Generic.List[object]'
     $script:LastPack = ''
     $started = Get-Date
@@ -3043,6 +3132,7 @@ function Invoke-ConsolePack {
     if ($Mode -eq 'Session') {
         $script:PackDir = New-PackFolder -Requested $Folder -Name "session-$SessionId-$stamp"
         Invoke-SessionCollect -SessionId $SessionId -WithTranscript:$withTranscript
+        if ($notSignedIn) { Write-Source -Source 'Perception MCP: transcript' -File '' -Rows @() -Started $started -Request 'Perception MCP server: list_agent_runs, get_agent_run_messages' -ErrorText $notSignedIn -Status 'skipped' }
         Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $SessionId; Source = 'console'; Transcript = $withTranscript } -Started $started -Note ''
     } else {
         $script:PackDir = New-PackFolder -Requested $Folder -Name "collect-$stamp"
@@ -3058,7 +3148,7 @@ function Select-MatchingRows {
     # Nulls are dropped: an empty result passed as an argument arrives as $null, which would show as one blank grid row.
     $out = @($Rows | Where-Object { $null -ne $_ })
     if ($Column -and $Value -and $Value -ne 'All') { $out = @($out | Where-Object { "$($_.$Column)" -eq $Value }) }
-    if ($Text) { $out = @($out | Where-Object { $r = $_; @($r.PSObject.Properties | Where-Object { "$($_.Value)" -like "*$Text*" }).Count -gt 0 }) }
+    if ($Text) { $out = @($out | Where-Object { $r = $_; @($r.PSObject.Properties | Where-Object { "$($_.Value)".Contains($Text, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 }) }
     $out
 }
 
@@ -3071,7 +3161,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Activity'; Label = 'Risk indicators per agent'; Query = 'perception-agent-risk-indicators'; AgentParameter = $true; MaxDays = 30; Note = 'The risk indicators Defender keeps on each agent in the Agent 365 registry: severity, title, whether it is an exposure (a weakness, such as a compromised owner) or blast radius (how much harm misuse could do, such as a critical resource), the description, the evidence behind it and when it was last updated. Evidence can name people. Defender shows the same indicators on the agent''s page in the Agent 365 inventory.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; Command = 'Invoke-ObjectsTouchedQuery'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph: its name and real type (ObjectKind), what was asked of it, and whether it worked. Names come from the Defender exposure graph, then from Microsoft Graph when you can read the directory (NameSource). FailureMeaning explains failures, such as an agent identity blueprint looked up as a service principal; "(not in the directory)" means the id does not exist. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
-        [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; an evidence pack covers up to 30.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Defender data tools per agent'; Query = 'perception-agent-tool-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Calls to Defender data tools made as the agent user, with failures, duration and APIs reached, per agent and tool.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Actions beyond tools'; Query = 'perception-agent-actions-beyond-tools'; AgentParameter = $false; MaxDays = 30; Note = 'Mailbox access, incident tags, audit searches and other audited actions by agent users.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Microsoft Graph requests'; Query = 'perception-agent-graph-requests'; AgentParameter = $true; MaxDays = 30; Note = 'Which Graph APIs, incidents, alerts and users each agent read, the permissions in its token, and failed requests.' }
@@ -3134,12 +3224,29 @@ function ConvertTo-AgentListRow {
 $script:Work = New-Object 'System.Collections.Generic.List[object]'
 
 function Get-GraphAccessToken {
-    if ($script:TokenCache -and ((Get-Date) - $script:TokenCache.At).TotalMinutes -lt 20) { return $script:TokenCache.Token }
+    if (-not $script:TokenCache) { $script:TokenCache = [hashtable]::Synchronized(@{ Token = ''; Until = [datetime]::MinValue }) }
+    $now = (Get-Date).ToUniversalTime()
+    if ($script:TokenCache.Token -and $now -lt $script:TokenCache.Until) { return $script:TokenCache.Token }
     $response = Invoke-MgGraphRequest -Method GET -Uri "$script:GraphV1/organization?`$select=id" -OutputType HttpResponseMessage -SkipHttpErrorCheck
     $token = "$($response.RequestMessage.Headers.Authorization.Parameter)"
     if (-not $token) { throw 'No access token could be read from the sign-in. Sign in again with -SignIn.' }
-    $script:TokenCache = @{ Token = $token; At = Get-Date }
+    # Kept for 20 minutes, or until five minutes before it expires, when the sign-in gives a new one.
+    $until = $now.AddMinutes(20)
+    $expires = Get-TokenExpiry $token
+    if ($expires -and $expires.AddMinutes(-5) -lt $until) { $until = $expires.AddMinutes(-5) }
+    if ($until -lt $now.AddSeconds(30)) { $until = $now.AddSeconds(30) }
+    $script:TokenCache.Token = $token; $script:TokenCache.Until = $until
     $token
+}
+
+# When a token expires, read from the token itself. Nothing when it cannot be read.
+function Get-TokenExpiry {
+    param([string]$Token)
+    try {
+        $part = $Token.Split('.')[1].Replace('-', '+').Replace('_', '/')
+        $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($part.PadRight([int][Math]::Ceiling($part.Length / 4) * 4, '='))) | ConvertFrom-Json
+        if ($claims.exp) { [datetimeoffset]::FromUnixTimeSeconds([long]$claims.exp).UtcDateTime }
+    } catch { Write-Verbose 'The token does not say when it expires.' }
 }
 
 function Start-ConsoleWork {
@@ -3148,10 +3255,14 @@ function Start-ConsoleWork {
     $arm = if ($script:ArmToken -and $script:ArmToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:ArmToken.AccessToken } else { '' }
     $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo; McpAccessToken = $mcp; ArmAccessToken = $arm }
     $path = $script:ScriptPath
-    $token = Get-GraphAccessToken
+    # Without a token, such as offline, the work ends with that error like any other failed work.
+    $noToken = ''
+    try { $null = Get-GraphAccessToken } catch { $noToken = "$($_.Exception.Message)" }
+    $box = $script:TokenCache
     $job = Start-ThreadJob -ScriptBlock {
+        if ($using:noToken) { throw $using:noToken }
         . $using:path
-        $script:AccessToken = $using:token
+        $script:TokenBox = $using:box
         $shared = $using:state
         foreach ($k in $shared.Keys) { Set-Variable -Name $k -Value $shared[$k] -Scope Script }
         $splat = $using:Arguments
@@ -3163,6 +3274,10 @@ function Start-ConsoleWork {
 }
 
 function Update-ConsoleWork {
+    # Long work, such as an evidence pack, outlives a token, so it is renewed here while anything runs.
+    if ($script:Work.Count -and $script:TokenCache -and (Get-Date).ToUniversalTime() -ge $script:TokenCache.Until) {
+        try { $null = Get-GraphAccessToken } catch { $script:TokenCache.Until = (Get-Date).ToUniversalTime().AddMinutes(1); Write-ConsoleLog "The sign-in could not be renewed: $($_.Exception.Message)" }
+    }
     foreach ($w in $script:Work.ToArray()) {
         if ($w.Job.State -notin 'Completed', 'Failed', 'Stopped') { continue }
         $out = $null; $err = ''
@@ -3198,8 +3313,8 @@ function Update-WorkStatus {
     $script:Ui.WorkBar.Visibility = if ($running) { 'Visible' } else { 'Hidden' }
 }
 
-# Run what a button or double-click asks for. WPF swallows an error raised in a handler, so it is logged, shown in the status
-# bar, and explained in a message box instead.
+# Run what a button or double-click asks for. An error is logged, shown in the status bar, and explained in a message box. One that
+# escapes a handler would close the console, so Show-Console catches those too.
 function Invoke-ConsoleAction {
     param([string]$Name, [scriptblock]$Action)
     Write-ConsoleLog "Action: $Name"
@@ -3210,6 +3325,26 @@ function Invoke-ConsoleAction {
         Set-ConsoleStatus "$Name failed: $($_.Exception.Message)"
         [Windows.MessageBox]::Show("$Name failed: $($_.Exception.Message)$where", 'Microsoft Perception Operation Console', 'OK', 'Warning') | Out-Null
     }
+}
+
+# A message box shown once the current work is done: one opened inside it would hold up every other result until it is closed.
+function Show-LaterMessage {
+    param([string]$Text, [string]$Title, [string]$Icon = 'Information', [string]$Open)
+    $null = $script:Ui.Window.Dispatcher.BeginInvoke([Action[object]] {
+            param($m)
+            $answer = [Windows.MessageBox]::Show($m.Text, $m.Title, $(if ($m.Open) { 'YesNo' } else { 'OK' }), $m.Icon)
+            if ($m.Open -and $answer -eq 'Yes') { if ($m.Open -like 'https://*') { Open-Url $m.Open } else { Start-Process explorer.exe "`"$($m.Open)`"" } }
+        }, [object]@{ Text = $Text; Title = $Title; Icon = $Icon; Open = $Open })
+}
+
+# Whether a double-click was on a row, not on a column header or a scroll bar.
+function Test-RowClick {
+    param([object]$Source)
+    $node = $Source
+    while ($node -and $node -isnot [Windows.Controls.DataGridRow]) {
+        $node = if ($node -is [Windows.Media.Visual]) { [Windows.Media.VisualTreeHelper]::GetParent($node) } elseif ($node -is [Windows.FrameworkContentElement]) { $node.Parent } else { $null }
+    }
+    [bool]$node
 }
 
 function Set-ConsoleStatus {
@@ -3941,7 +4076,7 @@ STYLES
       </StackPanel>
     </DockPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{DynamicResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
-    <TabControl x:Name="Tabs" Background="{DynamicResource Surface}">
+    <TabControl Background="{DynamicResource Surface}">
       <TabItem Header="Summary"><DataGrid x:Name="SummaryGrid" Margin="8"/></TabItem>
       <TabItem x:Name="OutputsTab" Header="Outputs">
         <DockPanel Margin="8">
@@ -4529,12 +4664,26 @@ function Show-PlaybookList {
     $script:Ui.PlaybookCount.Text = if (@($script:PlaybookRows).Count) { Get-PlaybookCountText -Shown $rows.Count -Rows $script:PlaybookRows } else { 'Select Load playbooks to read them from the Perception MCP server.' }
 }
 
+# The MCP server's sign-in follows the console's account. One completed with another account, such as a guest's home account, is
+# the one renewed later.
+function Get-McpSignInArguments {
+    $account = if ($script:McpToken -and $script:McpToken.Account) { $script:McpToken.Account } else { $script:ContextInfo.Account }
+    @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $account; Client = "$ClientId" }
+}
+
+function Test-McpSignedIn { [bool]($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) }
+
 function Start-PlaybookLoad {
-    $script:PlaybookDays = Get-PeriodDays
+    if ($script:PlaybookBusy) { return }
+    $script:PlaybookBusy = $true
     $load = {
         Set-ConsoleStatus 'Reading playbooks and session playbooks from the Perception MCP server...'
-        Start-ConsoleWork -Label 'playbooks' -Command 'Get-PlaybookData' -Arguments @{ Days = $script:PlaybookDays } -OnDone {
-            param($out, $err)
+        $script:PlaybookDays = Get-PeriodDays
+        Start-ConsoleWork -Label 'playbooks' -Command 'Get-PlaybookData' -Arguments @{ Days = $script:PlaybookDays } -Context $script:PlaybookDays -OnDone {
+            param($out, $err, $days)
+            $script:PlaybookBusy = $false
+            # The period changed while this ran, so its session counts are for another one.
+            if ($days -ne (Get-PeriodDays)) { Start-PlaybookLoad; return }
             if ($err) { $script:DataErrors['playbooks'] = $err; Show-HomeCards; Set-ConsoleStatus "Playbooks could not be read: $err"; return }
             $data = @($out)[-1]
             $script:PlaybookRows = @($data.Playbooks)
@@ -4545,11 +4694,11 @@ function Start-PlaybookLoad {
             Set-ConsoleStatus ('{0} playbooks; {1} sessions in the period named their playbook. {2}' -f @($script:PlaybookRows).Count, @($script:McpSessionRows).Count, $data.Note).Trim()
         }
     }
-    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load; return }
+    if (Test-McpSignedIn) { & $load; return }
     Set-ConsoleStatus 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
-    Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $load -OnDone {
+    Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments (Get-McpSignInArguments) -Context $load -OnDone {
         param($out, $err, $next)
-        if ($err) { Set-ConsoleStatus "No playbooks: $err"; return }
+        if ($err) { $script:PlaybookBusy = $false; Set-ConsoleStatus "No playbooks: $err"; return }
         $script:McpToken = @($out)[-1]
         & $next
     }
@@ -4557,6 +4706,7 @@ function Start-PlaybookLoad {
 
 # Approvals page: requests waiting for a person, read from the MCP server when the page opens and on Check now.
 $script:ApprovalRows = $null
+$script:ApprovalNote = ''
 
 function Show-ApprovalList {
     $all = $script:ApprovalRows
@@ -4565,6 +4715,7 @@ function Show-ApprovalList {
     $script:Ui.ApprovalCount.Text = if ($null -eq $all) { 'Select Check now to read waiting requests from the Perception MCP server.' }
                                     elseif (-not @($all).Count) { 'Nothing is waiting for a person.' }
                                     else { '{0:N0} of {1:N0} requests waiting' -f $rows.Count, @($all).Count }
+    if ($script:ApprovalNote) { $script:Ui.ApprovalCount.Text = $(if (@($all).Count) { "$($script:Ui.ApprovalCount.Text). " } else { 'Nothing found in the last 7 days. ' }) + $script:ApprovalNote }
     $script:Ui.NavApprovals.Content = if (@($all).Count) { 'Approvals ({0})' -f @($all).Count } else { 'Approvals' }
     Show-ApprovalDetail
 }
@@ -4577,24 +4728,29 @@ function Show-ApprovalDetail {
 }
 
 function Start-ApprovalLoad {
+    if ($script:ApprovalBusy) { return }
+    $script:ApprovalBusy = $true
+    $script:Ui.ApprovalCheck.IsEnabled = $false
     $load = {
         Set-ConsoleStatus 'Reading requests waiting for a person from the Perception MCP server...'
-        $script:Ui.ApprovalCheck.IsEnabled = $false
         Start-ConsoleWork -Label 'approvals' -Command 'Get-PendingApprovals' -OnDone {
             param($out, $err)
+            $script:ApprovalBusy = $false
             $script:Ui.ApprovalCheck.IsEnabled = $true
             if ($err) { Set-ConsoleStatus "Waiting requests could not be read: $err"; return }
-            $script:ApprovalRows = @($out | Where-Object { $null -ne $_ } | Sort-Object @{ Expression = { if ("$($_.WaitedMinutes)" -ne '') { [double]$_.WaitedMinutes } else { 0 } }; Descending = $true })
+            $found = @($out)[-1]
+            $script:ApprovalNote = "$($found.Note)"
+            $script:ApprovalRows = @($found.Rows | Where-Object { $null -ne $_ } | Sort-Object @{ Expression = { if ("$($_.WaitedMinutes)" -ne '') { [double]$_.WaitedMinutes } else { 0 } }; Descending = $true })
             $script:Ui.ApprovalChecked.Text = 'Checked {0:HH:mm} UTC' -f (Get-Date).ToUniversalTime()
             Show-ApprovalList
-            Set-ConsoleStatus $(if (@($script:ApprovalRows).Count) { '{0} requests are waiting for a person.' -f @($script:ApprovalRows).Count } else { 'Nothing is waiting for a person.' })
+            Set-ConsoleStatus $(if (@($script:ApprovalRows).Count) { '{0} requests are waiting for a person.' -f @($script:ApprovalRows).Count } else { $script:Ui.ApprovalCount.Text })
         }
     }
-    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load; return }
+    if (Test-McpSignedIn) { & $load; return }
     Set-ConsoleStatus 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
-    Start-ConsoleWork -Label 'approvals sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $load -OnDone {
+    Start-ConsoleWork -Label 'approvals sign-in' -Command 'Get-McpTokenInfo' -Arguments (Get-McpSignInArguments) -Context $load -OnDone {
         param($out, $err, $next)
-        if ($err) { Set-ConsoleStatus "No waiting requests: $err"; return }
+        if ($err) { $script:ApprovalBusy = $false; $script:Ui.ApprovalCheck.IsEnabled = $true; Set-ConsoleStatus "No waiting requests: $err"; return }
         $script:McpToken = @($out)[-1]
         & $next
     }
@@ -4611,7 +4767,16 @@ function Show-SessionList {
     $kind = "$($script:Ui.SessionInitiation.SelectedItem.Content)"
     $rows = @(Select-MatchingRows -Rows $script:SessionRows -Text $script:Ui.SessionSearch.Text -Column 'Initiation' -Value $kind)
     $script:Ui.SessionGrid.ItemsSource = $rows
-    $script:Ui.SessionCount.Text = '{0:N0} of {1:N0} sessions' -f $rows.Count, @($script:SessionRows).Count
+    $script:Ui.SessionCount.Text = Get-ListCountText -Name 'sessions' -Total @($script:SessionRows).Count -Text ('{0:N0} of {1:N0} sessions' -f $rows.Count, @($script:SessionRows).Count)
+}
+
+# The count above a list, or why the list is empty or not up to date: still loading, or the query failed.
+function Get-ListCountText {
+    param([string]$Name, [int]$Total, [string]$Text)
+    $failure = if ($script:DataErrors) { "$($script:DataErrors[$Name])" } else { '' }
+    if ($failure) { return $(if ($Total) { "$Text, not refreshed: $failure" } else { "Not available: $failure" }) }
+    if (-not $Total -and $script:RefreshPending -and $script:RefreshPending.Contains($Name)) { return 'Loading...' }
+    $Text
 }
 
 # Activity and Changes pages: one view at a time, read when first shown and kept until Refresh or a new period or agent.
@@ -4706,6 +4871,7 @@ function Show-QueryViewRows {
     $shown = @(Select-MatchingRows -Rows @(Select-AgentRows -Rows $rows -Agent $agent) -Text $script:Ui["${Page}Search"].Text)
     $script:Ui["${Page}Grid"].ItemsSource = $shown
     $script:Ui["${Page}Count"].Text = if (@($rows).Count -eq 0 -or $shown.Count -eq 0) { '0 rows' } else { '{0:N0} of {1:N0} rows' -f $shown.Count, @($rows).Count }
+    if ($agent -and @($rows).Count -and -not @('AgentName', 'Agent' | Where-Object { @($rows)[0].PSObject.Properties[$_] }).Count) { $script:Ui["${Page}Count"].Text += '. The agent filter does not apply to this view.' }
     $empty = Get-EmptyViewText -Rows $rows -Shown $shown -Agent $agent -Search $script:Ui["${Page}Search"].Text -AllRows $script:ViewCache[('{0}|{1}|' -f $view.Query, $params.window)] -Period $params.window
     if ($script:Ui["${Page}Empty"]) {
         $script:Ui["${Page}Empty"].Text = $empty
@@ -4735,7 +4901,7 @@ function Update-AgentFilters {
 function Show-AgentList {
     $rows = @(Select-MatchingRows -Rows $script:AgentRows -Text $script:Ui.AgentSearch.Text)
     $script:Ui.AgentGrid.ItemsSource = $rows
-    $script:Ui.AgentCount.Text = '{0:N0} agents' -f $rows.Count
+    $script:Ui.AgentCount.Text = Get-ListCountText -Name 'inventory' -Total @($script:AgentRows).Count -Text ('{0:N0} agents' -f $rows.Count)
 }
 
 # The facts of the selected agent in the side panel, in groups; each fact is a label and a value, and risk shows as a coloured label.
@@ -4769,7 +4935,8 @@ function Show-AgentDetail {
     $row = $script:Ui.AgentGrid.SelectedItem
     $facts = $script:Ui.AgentFacts
     $facts.Children.Clear()
-    foreach ($b in 'AgentSessions', 'AgentActivity', 'AgentRisks') { $script:Ui[$b].IsEnabled = [bool]$row }
+    # The agent filter of the Activity page cannot name an agent user that was not resolved.
+    foreach ($b in 'AgentSessions', 'AgentActivity', 'AgentRisks') { $script:Ui[$b].IsEnabled = [bool]$row -and ($b -eq 'AgentSessions' -or $row.Agent -ne 'Unresolved agent user') }
     if (-not $row) { $script:Ui.AgentDetail.ItemsSource = $null; $script:Ui.AgentPanelTitle.Text = 'Select an agent'; return }
     $script:Ui.AgentPanelTitle.Text = "$($row.Agent)"
     $script:Ui.AgentPanelTitle.ToolTip = "$($row.Agent)"
@@ -4831,14 +4998,14 @@ function Format-SavedTime {
 
 # The top bar says how fresh the results are: saved results while the queries run again, then the time of the last update.
 function Get-FreshnessText {
-    param([hashtable]$Saved, [int]$Pending, [datetime]$Now = (Get-Date))
-    if (-not $Saved -or -not $Saved.Count) { return 'Updated {0:HH:mm}' -f $Now }
+    param([hashtable]$Saved, [int]$Pending, [datetime]$Now = (Get-Date), [int]$Failed)
+    if (-not $Saved -or -not $Saved.Count) { return $(if ($Pending) { 'Refreshing...' } elseif ($Failed) { 'Updated {0:HH:mm}, {1} not read' -f $Now, $Failed } else { 'Updated {0:HH:mm}' -f $Now }) }
     $oldest = Format-SavedTime ($Saved.Values | Sort-Object | Select-Object -First 1)
     if ($Pending) { "Saved results from $oldest, refreshing..." } else { "Some results are from $oldest" }
 }
 
 function Update-FreshnessText {
-    $script:Ui.UpdatedText.Text = Get-FreshnessText -Saved $script:SavedShown -Pending $script:RefreshPending.Count
+    $script:Ui.UpdatedText.Text = Get-FreshnessText -Saved $script:SavedShown -Pending $script:RefreshPending.Count -Failed @($script:DataErrors.Keys | Where-Object { $_ -ne 'playbooks' }).Count
 }
 
 # Read the period's data again: each query runs on its own, and the cards and grids fill in as each one returns.
@@ -4847,16 +5014,22 @@ function Start-ConsoleRefresh {
     $script:Data = @{}; $script:DataErrors = @{}
     if (@($script:PlaybookRows).Count) { $script:Data['playbooks'] = @($script:PlaybookRows) }
     $script:SessionRows = @()
+    $queries = [ordered]@{ sessions = 'perception-sessions'; consumption = 'perception-consumption'; inventory = 'perception-agent-inventory'; mcpClients = 'perception-mcp-clients'; policyChanges = 'perception-agent-policy-changes' }
+    $script:RefreshPending = [Collections.Generic.HashSet[string]]::new([string[]]@($queries.Keys))
+    $script:SavedShown = @{}
+    # The playbooks' session counts follow the period: read them again, or drop them when the MCP sign-in has ended.
+    if (@($script:PlaybookRows).Count -and -not $script:PlaybookBusy) {
+        if (Test-McpSignedIn) { Start-PlaybookLoad }
+        elseif ($script:PlaybookDays -ne $days) { $script:PlaybookRows = @(); $script:McpSessionRows = @(); $script:Data.Remove('playbooks'); Show-PlaybookList }
+    }
     Show-HomeCards
     Show-SessionList
+    Show-AgentList
+    Update-FreshnessText
     $script:Ui.AgentWork.ItemsSource = $null
     $script:ViewCache = @{}; $script:ViewErrors = @{}
-    # Playbook counts follow the period: read them again when they were loaded and the MCP sign-in is still valid.
-    if (@($script:PlaybookRows).Count -and $script:PlaybookDays -ne $days -and $script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpSessionRows = @(); Start-PlaybookLoad }
     foreach ($page in 'Activity', 'Changes') { if ($script:Ui["Page$page"].Visibility -eq 'Visible') { Show-QueryView $page } }
     $script:RefreshId = [guid]::NewGuid().ToString()
-    $script:SavedShown = @{}
-    $script:RefreshPending = [Collections.Generic.HashSet[string]]::new()
     $onData = {
         param($out, $err, $ctx, $savedUtc)
         $name = $ctx.Name
@@ -4875,6 +5048,9 @@ function Start-ConsoleRefresh {
         } else { $script:SavedShown.Remove($name) }
         if ($err) { $script:DataErrors[$name] = $err } else { $script:Data[$name] = @($out); $script:DataErrors.Remove($name) }
         Update-FreshnessText
+        if (-not $script:RefreshPending.Count -and "$($script:Ui.StatusText.Text)" -like 'Reading the last*') { Set-ConsoleStatus ('Read the last {0} days. Times are UTC.' -f $ctx.Days) }
+        if ($err -and $name -eq 'sessions') { Show-SessionList }
+        if ($err -and $name -eq 'inventory') { Show-AgentList }
         if ($name -eq 'sessions' -and -not $err) {
             $script:SessionRows = @(ConvertTo-SessionListRow @($out))
             if (@($script:McpSessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
@@ -4884,8 +5060,6 @@ function Start-ConsoleRefresh {
         if ($name -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
         Show-HomeCards
     }
-    $queries = [ordered]@{ sessions = 'perception-sessions'; consumption = 'perception-consumption'; inventory = 'perception-agent-inventory'; mcpClients = 'perception-mcp-clients'; policyChanges = 'perception-agent-policy-changes' }
-    foreach ($k in $queries.Keys) { [void]$script:RefreshPending.Add($k) }
     if (-not $NoSavedResults) {
         foreach ($k in $queries.Keys) {
             $saved = Read-ConsoleResult -Tenant $script:ContextInfo.TenantId -Days $days -Name $k
@@ -4895,7 +5069,7 @@ function Start-ConsoleRefresh {
     foreach ($k in $queries.Keys) {
         $context = [pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }
         $command = if ($k -eq 'policyChanges') { 'Invoke-PolicyChangeQuery' } else { 'Invoke-NamedQuery' }
-        Start-ConsoleWork -Label $k -Command $command -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $context
+        Start-ConsoleWork -Label $k -Command $command -Arguments @{ Name = $queries[$k]; Parameters = @{ window = $(if ($k -eq 'inventory') { '30d' } else { "${days}d" }) } } -OnDone $onData -Context $context
     }
     Set-ConsoleStatus ("Reading the last {0} days. Times are UTC." -f $days)
 }
@@ -4903,36 +5077,35 @@ function Start-ConsoleRefresh {
 function Start-CoverageCheck {
     $script:CoverageRows = @(Get-PermissionRows -Granted $script:GrantedScopes)
     $script:Ui.CoverageGrid.ItemsSource = $script:CoverageRows
-    Start-ConsoleWork -Label 'coverage' -Command 'Get-CoverageProbeRows' -OnDone {
-        param($out, $err)
+    Start-ConsoleWork -Label 'coverage' -Command 'Get-CoverageProbeRows' -Context $script:CoverageRows -OnDone {
+        param($out, $err, $permissions)
         if ($err) { Set-ConsoleStatus "Coverage check failed: $err"; return }
-        $script:CoverageRows = @($script:CoverageRows) + @($out)
+        $script:CoverageRows = @($permissions) + @($out)
         $script:Ui.CoverageGrid.ItemsSource = $script:CoverageRows
     }
 }
 
 function Start-PackWork {
-    param([string]$Mode, [string]$SessionId)
+    param([string]$Mode, [string]$SessionId, [switch]$Transcript)
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
     $dialog.Description = 'Where to save the evidence pack. It holds tenant data.'
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $days = Get-PeriodDays
     $name = if ($Mode -eq 'Session') { "session-$SessionId" } else { "collect-$days-days" }
     $folder = Join-Path $dialog.SelectedPath ("{0}-{1:yyyyMMdd-HHmmss}" -f $name, (Get-Date))
-    Start-ConsoleWork -Label "evidence pack ($name)" -Command 'Invoke-ConsolePack' -Arguments @{ Mode = $Mode; SessionId = $SessionId; Days = $days; Folder = $folder } -Context $folder -OnDone {
+    Start-ConsoleWork -Label "evidence pack ($name)" -Command 'Invoke-ConsolePack' -Arguments @{ Mode = $Mode; SessionId = $SessionId; Days = $days; Folder = $folder; Transcript = [bool]$Transcript; SignIn = (Get-McpSignInArguments) } -Context $folder -OnDone {
         param($out, $err, $ctx)
-        if ($err) { [Windows.MessageBox]::Show("The evidence pack could not be completed: $err", 'Microsoft Perception Operation Console', 'OK', 'Warning') | Out-Null; return }
+        if ($err) { Show-LaterMessage -Text "The evidence pack could not be completed: $err" -Title 'Evidence pack' -Icon 'Warning'; return }
         $result = @($out)[-1]
         $failed = @($result.Sources | Where-Object { $_.Status -in 'failed', 'skipped', 'partial' })
         $text = "Saved to $($result.Path)`n`n{0} sources, {1} not complete. The manifest lists each with the reason.`n`nOpen the folder?" -f @($result.Sources).Count, $failed.Count
-        if ([Windows.MessageBox]::Show($text, 'Evidence pack', 'YesNo', 'Information') -eq 'Yes') { Start-Process explorer.exe $result.Path }
+        Show-LaterMessage -Text $text -Title 'Evidence pack' -Open $result.Path
     }
 }
 
 # Load a session's transcript: sign in for the MCP server first when no token is held, then read the transcript in the background.
 function Start-TranscriptLoad {
     param([hashtable]$Window)
-    Write-ConsoleLog "Transcript requested; token held: $([bool]($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)))"
     $Window.LoadTranscript.IsEnabled = $false
     $load = {
         param($x)
@@ -4944,14 +5117,17 @@ function Start-TranscriptLoad {
             $y.Transcript = @($out)
             $y.Approvals = @(Get-TranscriptApproval -Rows $y.Transcript)
             $y.TranscriptType.ItemsSource = @('All') + @(if ($y.Approvals.Count) { 'Approvals' }) + @($y.Transcript | Select-Object -ExpandProperty Type -Unique | Sort-Object)
+            $y['TranscriptRead'] = $true
+            # Unset first: choosing All again would not count as a change, and the rows shown would stay the old ones.
+            $y.TranscriptType.SelectedIndex = -1
             $y.TranscriptType.SelectedIndex = 0
             $y.LoadTranscript.Content = 'Reload transcript'
         }
     }
-    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load $Window; return }
+    if (Test-McpSignedIn) { & $load $Window; return }
     $Window.TranscriptCount.Text = 'Signing in to the Perception MCP server. The first time, a browser page opens to sign in; after that the saved sign-in is used...'
     $Window['Load'] = $load
-    Start-ConsoleWork -Label 'transcript sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId; LoginHint = $script:ContextInfo.Account } -Context $Window -OnDone {
+    Start-ConsoleWork -Label 'transcript sign-in' -Command 'Get-McpTokenInfo' -Arguments (Get-McpSignInArguments) -Context $Window -OnDone {
         param($out, $err, $x)
         if ($err) { $x.LoadTranscript.IsEnabled = $true; $x.TranscriptCount.Text = "No transcript: $err"; return }
         $script:McpToken = @($out)[-1]
@@ -5006,6 +5182,7 @@ function Show-ToolCallWindow {
         $x.CallGrid.ItemsSource = $rows
         $x.CallCount.Text = '{0:N0} of {1:N0} calls' -f $rows.Count, @($x.Calls).Count
     }
+    $d['Filter'] = $filter
     $d.CallSearch.Add_TextChanged($filter)
     $open = {
         param($s)
@@ -5017,15 +5194,15 @@ function Show-ToolCallWindow {
         }
     }
     $d.OpenCallSession.Add_Click($open)
-    $d.CallGrid.Add_MouseDoubleClick($open)
+    $d['Open'] = $open
+    $d.CallGrid.Add_MouseDoubleClick({ param($s, $e) if (Test-RowClick $e.OriginalSource) { & ([Windows.Window]::GetWindow($s).Tag.Open) $s } })
     $d.ExportCalls.Add_Click({ param($s) Invoke-ConsoleAction 'Export calls' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows (Get-GridRows $x.CallGrid) -Name ('tool-calls-{0}.csv' -f ("$($x.Window.Title)" -replace '\W+', '-').ToLowerInvariant()) } })
     $win.Show()
     Start-ConsoleWork -Label "Tool calls for $($Row.Tool)" -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-agent-tool-call-list'; Parameters = (Get-ToolCallParameters -Row $Row -Window $window) } -Context $d -OnDone {
         param($out, $err, $x)
         if ($err) { $x.CallCount.Text = Get-HuntingFailureText -Name 'perception-agent-tool-call-list' -Message $err; return }
         $x.Calls = @($out | Where-Object { $null -ne $_ })
-        $x.CallGrid.ItemsSource = $x.Calls
-        $x.CallCount.Text = '{0:N0} calls' -f @($x.Calls).Count
+        if ($x.Window.IsLoaded) { & $x.Filter $x.CallSearch }
     }
 }
 
@@ -5147,6 +5324,31 @@ function Start-RunAzureLoad {
     }
 }
 
+$script:StartLabel = 'Run playbook'
+
+# What came of a start, also when its window has been closed: a start that was not confirmed can have created a billed session.
+function Show-StartResult {
+    param([object]$Result, [string]$Problem, [hashtable]$Context)
+    $x = $Context.Window
+    $x['Starting'] = $false
+    $title = 'Run a playbook'
+    if ($Problem) {
+        $unconfirmed = $Problem -like "*$script:UnconfirmedStart*"
+        $text = if ($unconfirmed) { $Problem } else { "The session was not started: $Problem" }
+        if ($unconfirmed) { $x['Unconfirmed'] = $Problem }
+        Write-ConsoleLog $(if ($unconfirmed) { "Run: not confirmed: $Problem" } else { "Run: refused: $Problem" })
+        $x.RunNote.Text = $text
+        $x.RunStart.IsEnabled = -not $unconfirmed
+        if (-not $x.Window.IsLoaded) { Set-ConsoleStatus $text; Show-LaterMessage -Text "$($Context.Playbook)`n`n$text" -Title $title -Icon 'Warning' }
+        return
+    }
+    Write-ConsoleLog "Run: started session $($Result.SessionId) ($($Result.Status))"
+    $x.RunNote.Text = "Started session $($Result.SessionId) ($($Result.Status))."
+    Set-ConsoleStatus "Started Perception session $($Result.SessionId). Runs in the side menu shows its progress."
+    Add-ConsoleRun -SessionId $Result.SessionId -Playbook $Context.Playbook -InputText $Context.What -Status $Result.Status
+    Show-LaterMessage -Title $title -Open $Result.Link -Text "The session started.`n`nPlaybook: $($Context.Playbook)`nSession id: $($Result.SessionId)`nStatus: $($Result.Status)`n`nThe console checks it every 30 seconds while it is open and shows a Windows notification when it finishes; Runs in the side menu lists it with its results.`n`nOpen it in the Defender portal too?"
+}
+
 # $Key is the playbook to show first, such as the one selected on the Playbooks page.
 function Show-RunWindow {
     param([string]$Key)
@@ -5163,6 +5365,7 @@ function Show-RunWindow {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
         # After a start that was not confirmed, nothing more is started from this window.
+        if ($x['Starting']) { $x.RunStart.IsEnabled = $false; return }
         if ($x['Unconfirmed']) { $x.RunStart.IsEnabled = $false; $x.RunNote.Text = $x['Unconfirmed']; return }
         $p = $x.RunPlaybook.SelectedItem
         $in = Get-RunInputState $x
@@ -5203,6 +5406,8 @@ function Show-RunWindow {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
         $k = $x.RunKind.SelectedItem
+        # An id of one kind is never sent as another.
+        $x.RunValue.Text = ''
         $x.RunPick.ItemsSource = $null
         $x.RunPickNote.Text = ''
         $x.RunPick.IsEnabled = $x.RunSearch.IsEnabled = $false
@@ -5249,6 +5454,7 @@ function Show-RunWindow {
         param($s)
         Invoke-ConsoleAction 'Run playbook' {
             $x = [Windows.Window]::GetWindow($s).Tag
+            if ($x['Starting'] -or $x['Unconfirmed']) { return }
             $p = $x.RunPlaybook.SelectedItem
             $in = Get-RunInputState $x
             $kind = $in.Kind; $value = $in.Value; $sub = $in.Subscription
@@ -5262,23 +5468,15 @@ function Show-RunWindow {
             if ($kind -eq 'target') { $lines += @(Get-WebRunLines -Playbook $p -Options $options) }
             $what = if ($lines) { $lines -join "`n" } else { 'No input' }
             $via = if ($p.Via -eq 'Mcp') { "`nStarted through: the Perception MCP server" } else { '' }
-            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what$via`nAs: $($script:ContextInfo.Account)`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone.$(if ($p.Caution) { "`n`n$($p.Caution)" })"
+            $account = if ($p.Via -eq 'Mcp' -and $script:McpToken.Account) { $script:McpToken.Account } else { $script:ContextInfo.Account }
+            $text = "Start a Perception session?`n`nPlaybook: $($p.Playbook)`n$what$via`nAs: $account`nTenant: $($script:TenantLabel)`n`nThe agents start working as soon as the session is created, and it is billed like any other session. To end it, stop it in Perception; a stop cannot be undone.$(if ($p.Caution) { "`n`n$($p.Caution)" })"
             if ([Windows.MessageBox]::Show($text, 'Run a playbook', 'YesNo', 'Question', 'No') -ne 'Yes') { $x.RunNote.Text = 'Not started.'; return }
+            $x['Starting'] = $true
             $x.RunStart.IsEnabled = $false
-            $x['RunWhat'] = ($what -replace "`n", '; ')
             $x.RunNote.Text = 'Starting the session...'
             Write-ConsoleLog "Run: starting a session from playbook $($p.UniqueName)"
-            Start-ConsoleWork -Label 'Run playbook' -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub; Options = $options } -Context $x -OnDone {
-                param($out, $err, $x)
-                if ("$err" -like "*$script:UnconfirmedStart*") { $x['Unconfirmed'] = "$err"; $x.RunNote.Text = "$err"; Write-ConsoleLog "Run: not confirmed: $err"; return }
-                if ($err) { $x.RunNote.Text = "The session was not started: $err"; $x.RunStart.IsEnabled = $true; Write-ConsoleLog "Run: refused: $err"; return }
-                $r = @($out)[0]
-                Write-ConsoleLog "Run: started session $($r.SessionId) ($($r.Status))"
-                $x.RunNote.Text = "Started session $($r.SessionId) ($($r.Status))."
-                Set-ConsoleStatus "Started Perception session $($r.SessionId). Runs at the top shows its progress."
-                Add-ConsoleRun -SessionId $r.SessionId -Playbook $x.RunPlaybook.SelectedItem.Playbook -InputText $x.RunWhat -Status $r.Status
-                if ([Windows.MessageBox]::Show("The session started.`n`nSession id: $($r.SessionId)`nStatus: $($r.Status)`n`nThe console checks it every 30 seconds while it is open and shows a Windows notification when it finishes; Runs at the top lists it with its results.`n`nOpen it in the Defender portal too?", 'Run a playbook', 'YesNo', 'Information') -eq 'Yes') { Open-Url $r.Link }
-            }
+            $context = @{ Window = $x; Playbook = $p.Playbook; What = ($what -replace "`n", '; ') }
+            Start-ConsoleWork -Label $script:StartLabel -Command 'Start-PerceptionSession' -Arguments @{ Playbook = $p; Kind = $kind; Value = $value; Subscription = $sub; Options = $options } -Context $context -OnDone { param($out, $err, $c) Show-StartResult -Result @($out)[0] -Problem "$err" -Context $c }
         }
     })
     $win.Show()
@@ -5308,7 +5506,8 @@ function Start-OutputLoad {
         if ($err) { $x.OutputCount.Text = "The outputs could not be read: $err"; return }
         $rows = @($out | Where-Object { $null -ne $_ })
         $x.OutputGrid.ItemsSource = @($rows | Select-Object Number, Kind, ContentType, Size, File, Error, Path, Text)
-        $x.OutputCount.Text = if ($rows) { '{0} outputs, saved in {1}. Choose one to read it; the agents'' full findings and steps are in the Transcript tab.' -f $rows.Count, (Split-Path -Parent @($rows | Where-Object Path)[0].Path) } else { 'This session has no outputs. A running session adds them as its agents finish; the agents'' findings and steps are in the Transcript tab.' }
+        $saved = @($rows | Where-Object Path)
+        $x.OutputCount.Text = if ($saved) { '{0} outputs, {1} saved in {2}. Choose one to read it; the agents'' full findings and steps are in the Transcript tab.' -f $rows.Count, $saved.Count, (Split-Path -Parent $saved[0].Path) } elseif ($rows) { '{0} outputs, and none could be downloaded. Error says why.' -f $rows.Count } else { 'This session has no outputs. A running session adds them as its agents finish; the agents'' findings and steps are in the Transcript tab.' }
         if ($rows) { $x.OutputGrid.SelectedIndex = 0 }
         foreach ($c in $x.OutputGrid.Columns) { if ("$($c.SortMemberPath)" -in 'Path', 'Text') { $c.Visibility = 'Collapsed' } }
     }
@@ -5342,6 +5541,7 @@ function Update-RunsView {
         $x.RunsGrid.ItemsSource = @($script:Runs | Select-Object StartedUtc, Playbook, Input, Status, Detail, Outputs, FinishedUtc, SessionId)
         if ($keep) { $x.RunsGrid.SelectedItem = @($x.RunsGrid.ItemsSource | Where-Object SessionId -EQ $keep)[0] }
         $x.RunsNote.Text = if (@($script:Runs).Count) { '{0} runs, {1} running. Open results shows the outputs of the run you choose.' -f @($script:Runs).Count, $running } else { 'No runs yet. Start one with Run playbook... on the Playbooks page.' }
+        if ($script:RunPollError) { $x.RunsNote.Text += " $script:RunPollError" }
     }
 }
 
@@ -5349,7 +5549,6 @@ function Show-RunsWindow {
     if ($script:RunsWindow -and $script:RunsWindow.IsLoaded) { $script:RunsWindow.Activate() | Out-Null; return }
     $win = New-ConsoleWindow $script:RunsXaml
     $d = Get-NamedElements -Window $win -Xaml $script:RunsXaml
-    $d['Window'] = $win
     Enable-GridSorting $d
     $win.Tag = $d
     $win.Owner = $script:Ui.Window
@@ -5357,7 +5556,7 @@ function Show-RunsWindow {
     $selected = { param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.RunsGrid.SelectedItem; if ($r) { @($script:Runs | Where-Object SessionId -EQ $r.SessionId)[0] } }
     $d['Selected'] = $selected
     $d.RunsOpen.Add_Click({ param($s) Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
-    $d.RunsGrid.Add_MouseDoubleClick({ param($s) Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
+    $d.RunsGrid.Add_MouseDoubleClick({ param($s, $e) if (-not (Test-RowClick $e.OriginalSource)) { return }; Invoke-ConsoleAction 'Open results' { Open-RunSession (& ([Windows.Window]::GetWindow($s).Tag.Selected) $s) -Outputs } })
     $d.RunsDefender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $r = & ([Windows.Window]::GetWindow($s).Tag.Selected) $s; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $d.RunsCheck.Add_Click({ Invoke-ConsoleAction 'Check runs' { Start-RunPoll -All } })
     $d.RunsStop.Add_Click({ param($s) Invoke-ConsoleAction 'Stop session' { $r = & ([Windows.Window]::GetWindow($s).Tag.Selected) $s; if ($r) { Start-SessionStop -SessionId $r.SessionId -What "Playbook: $($r.Playbook). $($r.Input)" } } })
@@ -5382,7 +5581,8 @@ function Start-SessionStop {
             Set-ConsoleStatus (Get-StopResultText ([pscustomobject]@{ SessionId = $c.Id; Requested = $false; Status = $state.Status; Detail = $state.Detail }))
             return
         }
-        Confirm-SessionStop -SessionId $c.Id -What $c.What -Status $state.Status
+        # Asked once this work is done, so the question does not hold up other results.
+        $null = $script:Ui.Window.Dispatcher.BeginInvoke([Action[object]] { param($q) Invoke-ConsoleAction 'Stop session' { Confirm-SessionStop -SessionId $q.Id -What $q.What -Status $q.Status } }, [object]@{ Id = $c.Id; What = $c.What; Status = $state.Status })
     }
 }
 
@@ -5396,7 +5596,7 @@ function Confirm-SessionStop {
         param($out, $err, $id)
         if ($err) {
             Write-ConsoleLog "Stop failed: session $id, $err"
-            [Windows.MessageBox]::Show("Session $id could not be stopped: $err", 'Stop session', 'OK', 'Warning') | Out-Null
+            Show-LaterMessage -Text "Session $id could not be stopped: $err" -Title 'Stop session' -Icon 'Warning'
             return
         }
         $result = @($out)[-1]
@@ -5416,34 +5616,40 @@ function Start-RunPoll {
     Start-ConsoleWork -Label 'run status' -Command 'Get-RunStates' -Arguments @{ SessionIds = $ids } -OnDone {
         param($out, $err)
         $script:RunPollBusy = $false
-        if ($err) { Write-ConsoleLog "Run status could not be read: $err"; return }
+        $failed = @($out | Where-Object { $_ -and $_.Error })
+        $reason = if ($err) { $err } elseif ($failed) { "$($failed[0].Error)" } else { '' }
+        $script:RunPollError = if ($reason) { "The status of $(if ($err) { 'the runs' } else { "$($failed.Count) runs" }) could not be read: $reason" } else { '' }
+        if ($reason) { Write-ConsoleLog $script:RunPollError }
+        if ($err) { Update-RunsView; return }
         $merged = Merge-RunStates -Runs $script:Runs -States @($out)
         $script:Runs = $merged.Runs
         Save-RunList -Runs $script:Runs -TenantId $script:ContextInfo.TenantId.ToLowerInvariant()
         foreach ($r in $merged.Finished) {
             Write-ConsoleLog "Run: session $($r.SessionId) $($r.Status), $($r.Outputs) outputs"
-            Show-RunNotice $r
         }
+        if ($merged.Finished) { Show-RunNotice $merged.Finished }
         Update-RunsView
     }
 }
 
-# A Windows notification from the console's icon in the notification area; clicking it opens the run's results.
+# A Windows notification from the console's icon in the notification area; clicking it opens the run's results, or the list of
+# runs when several finished together.
 function Show-RunNotice {
-    param([object]$Run)
-    $n = Get-RunNotice $Run
+    param([object[]]$Runs)
+    $one = $Runs.Count -eq 1
+    $n = if ($one) { Get-RunNotice $Runs[0] } else { [pscustomobject]@{ Title = "$($Runs.Count) Perception sessions finished"; Text = (@($Runs | ForEach-Object { "$($_.Playbook): $($_.Status)" }) -join '; ') + '. Click to see the runs.' } }
     Set-ConsoleStatus "$($n.Title): $($n.Text)"
     if (-not $script:Tray) {
         Add-Type -AssemblyName System.Drawing
         $script:Tray = New-Object System.Windows.Forms.NotifyIcon
         $script:Tray.Icon = [System.Drawing.SystemIcons]::Information
         $script:Tray.Text = 'Microsoft Perception Operation Console'
-        $script:Tray.Add_BalloonTipClicked({ Invoke-ConsoleAction 'Open results' { $script:Ui.Window.Activate() | Out-Null; Open-RunSession $script:LastNoticeRun -Outputs } })
+        $script:Tray.Add_BalloonTipClicked({ Invoke-ConsoleAction 'Open results' { $script:Ui.Window.Activate() | Out-Null; if ($script:LastNoticeRun) { Open-RunSession $script:LastNoticeRun -Outputs } else { Show-RunsWindow } } })
         $script:Tray.Add_MouseClick({ Invoke-ConsoleAction 'Show console' { $script:Ui.Window.Activate() | Out-Null; Show-RunsWindow } })
     }
-    $script:LastNoticeRun = $Run
+    $script:LastNoticeRun = if ($one) { $Runs[0] } else { $null }
     $script:Tray.Visible = $true
-    $icon = if ($Run.Status -eq 'succeeded') { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning }
+    $icon = if (-not @($Runs | Where-Object Status -NE 'succeeded').Count) { [System.Windows.Forms.ToolTipIcon]::Info } else { [System.Windows.Forms.ToolTipIcon]::Warning }
     $script:Tray.ShowBalloonTip(10000, $n.Title, $n.Text, $icon)
 }
 
@@ -5453,7 +5659,9 @@ function Get-SessionLabels {
     $out = [Collections.Generic.List[object]]::new()
     $add = { param($Text, $Tone, $Tip) if ("$Text") { $out.Add([pscustomobject]@{ Text = "$Text"; Tone = $Tone; Tip = $Tip }) } }
     if ("$($Row.Status)") { & $add $Row.Status 'label' 'Status from the Perception MCP server' }
-    if ("$($Row.StartedBy)") { & $add 'Started by a person' 'accent' "Started by $($Row.StartedBy)" } else { & $add 'Automated or started by an agent' 'neutral' 'No person started this session' }
+    if ("$($Row.StartedBy)") { & $add 'Started by a person' 'accent' "Started by $($Row.StartedBy)" }
+    elseif (-not $Row.PSObject.Properties['Initiation']) { & $add 'Starter not known' 'neutral' 'This session is not in the Sessions list, which says who started each session' }
+    else { & $add 'Automated or started by an agent' 'neutral' 'No person started this session' }
     if ("$($Row.Playbook)") { & $add "Playbook: $($Row.Playbook)" 'neutral' 'The playbook this session ran' }
     if ("$($Row.Minutes)") { & $add ('{0} min' -f $Row.Minutes) 'neutral' 'Length of the session' }
     $agents = @("$($Row.Agents)" -split ',\s*' | Where-Object { $_ })
@@ -5476,14 +5684,15 @@ function Show-SessionWindow {
     $win.Title = "Session $($Row.SessionId)"
     $d.Heading.Text = "Session $($Row.SessionId)"
     foreach ($l in Get-SessionLabels $Row) { $box = New-ToneLabel -Text $l.Text -Tone $l.Tone; $box.Margin = '0,0,6,4'; $box.HorizontalAlignment = 'Left'; $box.ToolTip = $l.Tip; [void]$d.HeaderLabels.Children.Add($box) }
-    $d.SubHeading.Text = "Started $($Row.Started) UTC$(if ("$($Row.Minutes)") { ", $($Row.Minutes) minutes" }). $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' })$(if ("$($Row.Agents)") { " Agents: $($Row.Agents)." } elseif ("$($Row.Playbook)") { " Playbook: $($Row.Playbook)." })"
+    $starter = if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } elseif ($Row.PSObject.Properties['Initiation']) { 'Started by an agent or automation.' } else { 'Who started it is not known here.' }
+    $d.SubHeading.Text = "$(if ("$($Row.Started)") { "Started $($Row.Started) UTC" } else { 'Start time not known' })$(if ("$($Row.Minutes)") { ", $($Row.Minutes) minutes" }). $starter$(if ("$($Row.Agents)") { " Agents: $($Row.Agents)." } elseif ("$($Row.Playbook)") { " Playbook: $($Row.Playbook)." })"
     $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
     $d.Defender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" } })
-    $d.Pack.Add_Click({ param($s) Invoke-ConsoleAction 'Save evidence pack' { $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId } })
+    $d.Pack.Add_Click({ param($s) Invoke-ConsoleAction 'Save evidence pack' { $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId -Transcript:([bool]$x['TranscriptRead']) } })
     if ($AllowRun -and -not (Test-RunFinished $Row.Status)) { $d.StopSession.Visibility = 'Visible' }
     $d.StopSession.Add_Click({ param($s) Invoke-ConsoleAction 'Stop session' { $x = [Windows.Window]::GetWindow($s).Tag; Start-SessionStop -SessionId $x.SessionId } })
-    $d.ExportTimeline.Add_Click({ param($s) Invoke-ConsoleAction 'Export timeline' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Timeline -Name "timeline-$($x.SessionId).csv" } })
+    $d.ExportTimeline.Add_Click({ param($s) Invoke-ConsoleAction 'Export timeline' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows (Get-GridRows $x.TimelineGrid) -Name "timeline-$($x.SessionId).csv" } })
     $filter = {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
@@ -5491,6 +5700,7 @@ function Show-SessionWindow {
         $x.TimelineGrid.ItemsSource = $rows
         $x.TimelineCount.Text = '{0:N0} of {1:N0} events' -f $rows.Count, @($x.Timeline).Count
     }
+    $d['Filter'] = $filter
     $d.TimelineSearch.Add_TextChanged($filter)
     $d.TimelineSource.Add_SelectionChanged($filter)
     $d['Transcript'] = @()
@@ -5508,13 +5718,13 @@ function Show-SessionWindow {
         $rows = @(Select-MatchingRows -Rows $x.Transcript -Text $x.TranscriptSearch.Text -Column 'Type' -Value "$($x.TranscriptType.SelectedItem)")
         if ($x.HideUsage.IsChecked) { $rows = @($rows | Where-Object { -not ($_.Type -eq 'agentMessage' -and $_.Content -eq 'Usage') }) }
         $x.TranscriptGrid.ItemsSource = $rows
-        if (@($x.Transcript).Count) { $x.TranscriptCount.Text = '{0:N0} of {1:N0} messages' -f $rows.Count, @($x.Transcript).Count }
+        if ($x['TranscriptRead']) { $x.TranscriptCount.Text = $(if (@($x.Transcript).Count) { ('{0:N0} of {1:N0} messages. {2}' -f $rows.Count, @($x.Transcript).Count, (Get-TranscriptNote $x.Transcript)).Trim() } else { 'The transcript holds no messages.' }) }
     }
     $d.TranscriptSearch.Add_TextChanged($transcriptFilter)
     $d.TranscriptType.Add_SelectionChanged($transcriptFilter)
     $d.HideUsage.Add_Click($transcriptFilter)
     $d.TranscriptGrid.Add_SelectionChanged({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.TranscriptGrid.SelectedItem; $x.MessageText.Text = if ($r) { "$($r.Content)" } else { '' } })
-    $d.ExportTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Export transcript' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Transcript -Name "transcript-$($x.SessionId).csv" } })
+    $d.ExportTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Export transcript' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows (Get-GridRows $x.TranscriptGrid) -Name "transcript-$($x.SessionId).csv" } })
     $d.LoadTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Load transcript' { Start-TranscriptLoad ([Windows.Window]::GetWindow($s).Tag) } })
     $d.OutputCount.Text = 'The summary and files the session produced. Loading saves them under the console data folder and shows text outputs here.'
     $d.LoadOutputs.Add_Click({ param($s) Invoke-ConsoleAction 'Load outputs' { Start-OutputLoad ([Windows.Window]::GetWindow($s).Tag) } })
@@ -5524,17 +5734,16 @@ function Show-SessionWindow {
     $win.Show()
     if ($Outputs) { $d.OutputsTab.IsSelected = $true; Start-OutputLoad $d }
 
-    $days = [Math]::Min(30, [Math]::Max(1, [int][Math]::Ceiling(((Get-Date).ToUniversalTime() - ([datetime]"$($Row.Started)").ToUniversalTime()).TotalDays) + 1))
+    $days = if (-not "$($Row.Started)") { 30 } else { [Math]::Min(30, [Math]::Max(1, [int][Math]::Ceiling(((Get-Date).ToUniversalTime() - ([datetime]"$($Row.Started)").ToUniversalTime()).TotalDays) + 1)) }
     $d.TimelineCount.Text = 'Loading the timeline...'
     Start-ConsoleWork -Label 'timeline' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-session-trail'; Parameters = @{ sessionId = $Row.SessionId; window = "${days}d" } } -Context $d -OnDone {
         param($out, $err, $x)
         if ($err) { $x.TimelineCount.Text = "The timeline could not be read: $err"; return }
-        $x.Timeline = @($out)
+        $x.Timeline = @($out | Where-Object { $null -ne $_ })
         $sources = @('All') + @($x.Timeline | Select-Object -ExpandProperty Source -Unique | Sort-Object)
         $x.TimelineSource.ItemsSource = $sources
         $x.TimelineSource.SelectedIndex = 0
-        $x.TimelineGrid.ItemsSource = $x.Timeline
-        $x.TimelineCount.Text = '{0:N0} events' -f $x.Timeline.Count
+        if ($x.Window.IsLoaded) { & $x.Filter $x.TimelineSearch }
     }
     Start-ConsoleWork -Label 'tools' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-session-tools'; Parameters = @{ sessionId = $Row.SessionId; window = "${days}d" } } -Context $d -OnDone {
         param($out, $err, $x)
@@ -5697,11 +5906,20 @@ function Show-UpdatePackage {
 function Start-ConsoleUpdate {
     param([object]$Window)
     $x = $Window.Tag
-    if (@($script:Work | Where-Object { $_.Label -like 'evidence pack*' -or $_.Label -eq 'Run playbook' })) { $x.UpdateNote.Text = 'Wait until the evidence pack or the playbook start has finished, then select Update and restart again.'; return }
+    if (Get-UnfinishedText) { $x.UpdateNote.Text = 'Wait until the evidence pack or the playbook start has finished, then select Update and restart again.'; return }
     $others = @(Get-OtherConsole)
     if ($others) { $x.UpdateNote.Text = "Close the other consoles opened from this folder first ($($others.Count) open), then select Update and restart again."; return }
     $script:PendingUpdate = $x.Package
     $script:Ui.Window.Close()
+}
+
+# Work that should not be cut off: a playbook start, which can create a billed session the console would then not list, and an
+# evidence pack.
+function Get-UnfinishedText {
+    $labels = @($script:Work | ForEach-Object Label)
+    if ($labels -contains $script:StartLabel) { return 'A playbook is being started. If the console closes now, the session can still be created and billed, and Runs will not list it.' }
+    if ($labels -like 'evidence pack*') { return 'An evidence pack is being saved. If the console closes now, it stays incomplete.' }
+    ''
 }
 
 function Show-AddTenantWindow {
@@ -5727,13 +5945,15 @@ function Select-ConsoleTenant {
     $target = if ($Item.Kind -eq 'add') { Show-AddTenantWindow } else { $Item.TenantId }
     if (-not $target) { Update-TenantPicker; return }
     $name = if ($Item.Kind -eq 'add') { $target } else { $Item.Label }
-    $running = @($script:Work | Where-Object { $_.Job.State -eq 'Running' })
+    $running = @($script:Work)
     $text = "Open the console for ${name}?`n`nThis window closes and the console opens again for that tenant. Sign in there if asked; a tenant signed in to before opens without asking."
+    if (Get-UnfinishedText) { $text += "`n`n$(Get-UnfinishedText)" }
     if ($running) { $text += "`n`nThe work in progress here is stopped: $(@($running | ForEach-Object Label) -join ', ')." }
     if ([Windows.MessageBox]::Show($text, 'Switch tenant', 'YesNo', 'Question', 'No') -ne 'Yes') { Update-TenantPicker; return }
     $command = Get-SwitchCommand -Tenant $target -AllowRun:$AllowRun -DeviceCode:$DeviceCode -NoSavedResults:$NoSavedResults
     Write-ConsoleLog "Tenant: switching to $target"
-    Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList
+    try { Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList } catch { Update-TenantPicker; throw }
+    $script:CloseConfirmed = $true
     $script:Ui.Window.Close()
 }
 
@@ -5754,6 +5974,12 @@ function Show-Console {
     $win = New-ConsoleWindow $script:MainXaml
     $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml
     $script:Ui['Window'] = $win
+    $win.Dispatcher.Add_UnhandledException({
+            param($s, $e)
+            $e.Handled = $true
+            Write-ConsoleLog "Error in the window: $($e.Exception.Message)"
+            Set-ConsoleStatus "Something went wrong: $($e.Exception.Message)"
+        })
     Enable-GridSorting $script:Ui
     $script:Ui.Account.Text = "$($Context.Account)"
     $script:Ui.Account.ToolTip = "$($Context.Account), tenant $($Context.TenantId)"
@@ -5779,7 +6005,7 @@ function Show-Console {
         $script:Ui["${page}Export"].Add_Click({ param($s) $pg = $s.Name -replace 'Export$', ''; Invoke-ConsoleAction 'Export' { Save-GridRows -Rows (Get-GridRows $script:Ui["${pg}Grid"]) -Name ("{0}.csv" -f ("$($script:Ui["${pg}View"].SelectedItem)" -replace '\W+', '-').ToLowerInvariant()) } })
     }
     $script:Ui.ActivityCalls.Add_Click({ Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } })
-    $script:Ui.ActivityGrid.Add_MouseDoubleClick({ if (Test-ToolCallView) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
+    $script:Ui.ActivityGrid.Add_MouseDoubleClick({ param($s, $e) if ((Test-ToolCallView) -and (Test-RowClick $e.OriginalSource)) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
     $script:Ui.ActivityView.Add_SelectionChanged({ $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' } })
     $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
     Set-RowActions -Grid $script:Ui.SessionGrid -Actions @(@('Details...', $script:Ui.OpenSession), @('Open in Defender', $script:Ui.OpenDefender), @('Stop session', $script:Ui.SessionStop))
@@ -5798,11 +6024,11 @@ function Show-Console {
     $script:Ui.ThemeButton.Add_Click({ param($s) $button = $s; Invoke-ConsoleAction 'Theme' { (New-ThemeMenu -Button $button).IsOpen = $true } })
     $win.Add_Activated({ Sync-SystemTheme })
     $script:Ui.Refresh.Add_Click({ Invoke-ConsoleAction 'Refresh' { Start-ConsoleRefresh; Start-CoverageCheck } })
-    $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
+    $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Change period' { Start-ConsoleRefresh } } })
     $script:Ui.PackPeriod.Add_Click({ Invoke-ConsoleAction 'Save evidence pack' { Start-PackWork -Mode 'Collect' } })
     $script:Ui.SessionSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search sessions' { Show-SessionList } })
     $script:Ui.SessionInitiation.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Show-SessionList } })
-    $script:Ui.SessionGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
+    $script:Ui.SessionGrid.Add_MouseDoubleClick({ param($s, $e) if (-not (Test-RowClick $e.OriginalSource)) { return }; Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenSession.Add_Click({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $script:Ui.NavPlaybooks.Add_Checked({ Invoke-ConsoleAction 'Open Playbooks' { Select-ConsolePage 'Playbooks'; Show-PlaybookList } })
@@ -5813,7 +6039,7 @@ function Show-Console {
     $script:Ui.ApprovalGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Show request' { Show-ApprovalDetail } })
     $script:Ui.ApprovalOpen.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } else { Set-ConsoleStatus 'Select a request first.' } } })
     $script:Ui.ApprovalSession.Add_Click({ Invoke-ConsoleAction 'Open session' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Show-SessionWindow (Get-CallSessionRow ([pscustomobject]@{ SessionId = $r.SessionId; Started = ''; AgentName = $r.Agent })) } else { Set-ConsoleStatus 'Select a request first.' } } })
-    $script:Ui.ApprovalGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
+    $script:Ui.ApprovalGrid.Add_MouseDoubleClick({ param($s, $e) if (-not (Test-RowClick $e.OriginalSource)) { return }; Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.ApprovalGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
     $script:Ui.ApprovalExport.Add_Click({ Invoke-ConsoleAction 'Export approvals' { Save-GridRows -Rows (Get-GridRows $script:Ui.ApprovalGrid) -Name 'perception-waiting-requests.csv' } })
     Set-RowActions -Grid $script:Ui.ApprovalGrid -Actions @(@('Open in Defender', $script:Ui.ApprovalOpen), @('Details...', $script:Ui.ApprovalSession))
     if ($AllowRun) {
@@ -5856,7 +6082,14 @@ function Show-Console {
             Start-RunPoll
         })
     $win.Add_Closed({ if ($script:Tray) { $script:Tray.Visible = $false; $script:Tray.Dispose(); $script:Tray = $null } })
-    $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { Stop-Job -Job $w.Job -ErrorAction SilentlyContinue; Remove-Job -Job $w.Job -Force -ErrorAction SilentlyContinue } })
+    $script:CloseConfirmed = $false
+    $win.Add_Closing({
+            param($s, $e)
+            $text = Get-UnfinishedText
+            if ($text -and -not $script:CloseConfirmed -and [Windows.MessageBox]::Show("$text`n`nClose anyway?", 'Microsoft Perception Operation Console', 'YesNo', 'Warning', 'No') -ne 'Yes') { $e.Cancel = $true }
+        })
+    # Not waited for: work that waits for a browser sign-in would hold the console open for minutes.
+    $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { try { $w.Job.StopJobAsync() } catch { Write-Verbose $_.Exception.Message } } })
     $script:Ui.UpdateButton.Add_Click({ Invoke-ConsoleAction 'Updates' { Show-UpdateWindow } })
     $script:Ui.UpdateOpen.Add_Click({ Invoke-ConsoleAction 'Updates' { Show-UpdateWindow } })
     $script:Ui.UpdateDismiss.Add_Click({ $script:Ui.UpdateBar.Visibility = 'Collapsed' })
@@ -5916,7 +6149,10 @@ if ($mode -eq 'Gui') {
     $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode 'SignIn' -AllowRun:$AllowRun) -Granted @($context.Scopes)
     Show-Console -Context $context
     if ($script:PendingUpdate) {
-        try { Complete-ConsoleUpdate -Package $script:PendingUpdate -Parameters $PSBoundParameters }
+        # The tenant is named, because the saved sign-in can belong to another one by now.
+        $again = @{ TenantId = "$($context.TenantId)" }
+        foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'TenantId') { $again[$k] = $PSBoundParameters[$k] } }
+        try { Complete-ConsoleUpdate -Package $script:PendingUpdate -Parameters $again }
         catch { [Windows.MessageBox]::Show("$($_.Exception.Message)`n`nStart the console again to go on with the version you have.", 'Microsoft Perception Operation Console', 'OK', 'Warning') | Out-Null }
     }
     return
@@ -5935,10 +6171,10 @@ if ($mode -eq 'Session') {
     if ($Transcript) {
         Write-Host 'Signing in for the session transcript: a browser page opens.' -ForegroundColor DarkGray
         try { $null = Get-PerceptionMcpToken -Tenant $context.TenantId -Client $(if ($ClientId) { $ClientId } else { $script:GraphCliClientId }) -LoginHint $context.Account }
-        catch { Write-Warning "The transcript is skipped: $($_.Exception.Message)" }
+        catch { Write-Source -Source 'Perception MCP: transcript' -File '' -Rows @() -Started (Get-Date) -Request 'Perception MCP server: list_agent_runs, get_agent_run_messages' -ErrorText "$($_.Exception.Message)" -Status 'skipped' }
     }
     Invoke-SessionCollect -SessionId $Session -WithTranscript:($Transcript -and $script:McpToken)
-    Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $Session; Skip = @($Skip); Transcript = [bool]$Transcript; DownloadOutputs = (-not $NoOutputs -and $Skip -notcontains 'Sessions') } -Started $runStarted -Note 'Session chat, task steps, and approvals are in the Perception portal only.'
+    Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $Session; Skip = @($Skip); Transcript = [bool]$Transcript; DownloadOutputs = (-not $NoOutputs -and $Skip -notcontains 'Sessions') } -Started $runStarted -Note $(if ($Transcript) { '' } else { 'Add -Transcript for the agents'' messages, tool requests and approvals.' })
 } else {
     $script:PackDir = New-PackFolder -Requested $OutDir -Name "collect-$stamp"
     Write-Host ("Collecting {0} days of Perception evidence{1}" -f $Days, $(if ($AgentName) { " for $AgentName" })) -ForegroundColor Cyan

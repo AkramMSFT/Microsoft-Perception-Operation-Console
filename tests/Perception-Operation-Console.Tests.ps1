@@ -609,7 +609,7 @@ Describe 'Approvals' {
                     [pscustomobject]@{ value = @((& $script:Answer 'i1' '2026-12-18T09:30:00Z'), (& $script:Ask 'i2' '2026-12-18T10:00:00Z' "# Shielding plan`nBlock the port on 3 devices"), (& $script:Ask 'i1' '2026-12-18T09:00:00Z' 'First plan')) } }
             }
         }
-        $rows = @(Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)))
+        $rows = @((Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc))).Rows)
         $rows.Count | Should -Be 2
         $rows[0].Request | Should -Be 'Shielding plan'
         $rows[0].Waiting | Should -Be '2 h 0 min'
@@ -631,7 +631,7 @@ Describe 'Approvals' {
             [pscustomobject]@{ id = $script:WaitSid; status = 'succeeded'; statusDetail = 'completed'; displayName = 'Done'; tags = @(); createdDateTime = [datetime]'2026-12-07T10:00:00Z' }
         }
         Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
-        $rows = @(Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)))
+        $rows = @((Get-PendingApprovals -Now ([datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc))).Rows)
         $rows.Count | Should -Be 1
         $rows[0].SessionId | Should -Be $script:QuietSid
         $rows[0].Playbook | Should -Be 'Reduce exposures risk'
@@ -640,8 +640,15 @@ Describe 'Approvals' {
     It 'returns nothing, and reads nothing more, when no session waits' {
         Mock Get-PerceptionSessionList { }
         Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
-        @(Get-PendingApprovals).Count | Should -Be 0
+        $none = Get-PendingApprovals
+        @($none.Rows).Count | Should -Be 0
+        $none.Note | Should -BeNullOrEmpty
         Should -Invoke Invoke-McpTool -Times 1 -Exactly
+    }
+    It 'says when the sessions older than 7 days could not be read' {
+        Mock Get-PerceptionSessionList { throw 'Forbidden' }
+        Mock Invoke-McpTool { [pscustomobject]@{ value = @() } }
+        (Get-PendingApprovals).Note | Should -BeLike '*older than 7 days could not be read: Forbidden'
     }
     It 'reads with the read tools only' {
         $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1')
@@ -1174,7 +1181,7 @@ Describe 'Grid columns' {
 }
 
 Describe 'Stop session' {
-    BeforeAll { $script:Sid = '6c27d97a-8003-4993-a6e3-e3a8b5a52d50' }
+    BeforeAll { $script:Sid = '12345678-1111-2222-3333-444444444444' }
     It 'asks Perception to stop a running session' {
         Mock Invoke-Graph { if ($Method -eq 'POST') { [pscustomobject]@{ id = $script:Sid; status = 'running'; statusDetail = '' } } else { [pscustomobject]@{ id = $script:Sid; status = 'running'; statusDetail = '' } } }
         $r = Stop-PerceptionSession -SessionId $script:Sid
@@ -1218,8 +1225,9 @@ Describe 'Agent panel, session labels and row menus' {
         $labels = @(Get-SessionLabels ([pscustomobject]@{ Status = 'completed'; StartedBy = 'a@x'; Playbook = 'Triage'; Minutes = 4; Agents = 'One, Two'; FailedTools = 2 }))
         $labels.Text | Should -Be @('completed', 'Started by a person', 'Playbook: Triage', '4 min', '2 agents', '2 failed tool calls')
         ($labels | Where-Object Text -eq '2 failed tool calls').Tone | Should -Be 'bad'
-        $auto = @(Get-SessionLabels ([pscustomobject]@{ StartedBy = ''; Agents = 'One'; Minutes = ''; FailedTools = 0 }))
+        $auto = @(Get-SessionLabels ([pscustomobject]@{ StartedBy = ''; Initiation = 'Automated'; Agents = 'One'; Minutes = ''; FailedTools = 0 }))
         $auto.Text | Should -Be @('Automated or started by an agent', 'One')
+        @(Get-SessionLabels ([pscustomobject]@{ StartedBy = ''; Agents = 'One'; Minutes = '' })).Text | Should -Be @('Starter not known', 'One')
     }
     It 'copies a value or a whole row' {
         $item = [pscustomobject]@{ Agent = 'Triage'; Tools = '["a","b"]' }
@@ -1260,7 +1268,7 @@ Describe 'Session inputs' {
             $null
         )
         $text = Format-SessionInput $inputs
-        $text | Should -Be 'target=https://app.contoso.example; authentication=[masked] (Sign-in); customHeader=[masked]; keyword=[masked]; defenderIncidentId=42'
+        $text | Should -Be 'target=https://app.contoso.example; authentication=[masked]; customHeader=[masked]; keyword=[masked]; defenderIncidentId=42'
         $text | Should -Not -Match 'P@ss|abc'
     }
     It 'masks inputs in a session row' {
@@ -1382,7 +1390,7 @@ Describe 'Playbooks' {
             triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ displayName = 'Threat intelligence trigger'; acceptedInputTypes = @('defenderThreatIntelligenceId'); required = $true }) })
             agents = @([pscustomobject]@{ id = 'Microsoft.Defender.MainAgent' }, [pscustomobject]@{ id = 'Microsoft.Defender.InvestigationAgent' }) }
         $s1 = [pscustomobject]@{ id = 'S1'; status = 'succeeded'; statusDetail = 'completed'; createdAt = '2026-11-27T17:13:26.8+04:00'; displayName = 'x'
-            inputs = @([pscustomobject]@{ type = 'defenderThreatIntelligenceId'; value = 'v1'; displayName = 'Tool Profile: ARTEX' }); tags = @('method:Manual', 'playbookId=analyze-article') }
+            inputs = @([pscustomobject]@{ type = 'defenderThreatIntelligenceId'; value = 'v1'; displayName = 'Example article' }); tags = @('method:Manual', 'playbookId=analyze-article') }
     }
     It 'turns a playbook into a row with registry agent names and its inputs' {
         $r = ConvertTo-PlaybookRow $pb
@@ -1410,7 +1418,7 @@ Describe 'Playbooks' {
         $m.PlaybookKey | Should -Be 'analyze-article'
         $m.StartedHow | Should -Be 'Manual'
         $m.Status | Should -Be 'succeeded, completed'
-        $m.Inputs | Should -Be 'Tool Profile: ARTEX'
+        $m.Inputs | Should -Be 'Example article'
         $m.Created | Should -BeLike '2026-11-27T13:13:26*'
     }
     It 'reads an input that is only in a tag, and the CVEs in the session name' {
@@ -2050,5 +2058,164 @@ Describe 'Runs' {
         $rows[0].Path | Should -BeLike "$($script:DataRoot)*outputs*$($script:S1)*01-summary.md"
         $rows[1].Text | Should -BeLike 'A .pdf file*Open file*'
         { Get-SessionOutputs -SessionId '..\x' } | Should -Throw '*Not a session id*'
+    }
+}
+
+Describe 'Evidence that is complete, or says it is not' {
+    It 'writes a pack only to a new or empty folder' {
+        $folder = Join-Path $TestDrive 'pack'
+        New-PackFolder -Requested $folder -Name 'x' | Should -Not -BeNullOrEmpty
+        { New-PackFolder -Requested $folder -Name 'x' } | Should -Not -Throw
+        'old' | Set-Content -LiteralPath (Join-Path $folder 'old.csv')
+        { New-PackFolder -Requested $folder -Name 'x' } | Should -Throw '*is not empty*'
+    }
+    It 'filters rows by either agent column, and keeps rows that name no agent' {
+        Test-RowOfAgent -Row ([pscustomobject]@{ Agent = 'Triage' }) -Name 'Hunting' | Should -BeFalse
+        Test-RowOfAgent -Row ([pscustomobject]@{ AgentName = 'Hunting'; Agent = 'x' }) -Name 'Hunting' | Should -BeTrue
+        Test-RowOfAgent -Row ([pscustomobject]@{ Other = 1 }) -Name 'Hunting' | Should -BeTrue
+    }
+    It 'orders messages of the same time by number, not as text' {
+        $rows = '10', '9', '2' | ForEach-Object { [pscustomobject]@{ Timestamp = 't'; Sequence = $_ } }
+        ($rows | Sort-Object $script:MessageOrder).Sequence | Should -Be @('2', '9', '10')
+    }
+    It 'says when an agent run has more messages than are read' {
+        Get-TranscriptNote @([pscustomobject]@{ RunId = 'a' }) | Should -BeNullOrEmpty
+        Get-TranscriptNote @() | Should -BeNullOrEmpty
+        $keep = $script:MaxMessagesPerRun; $script:MaxMessagesPerRun = 2
+        try { Get-TranscriptNote @([pscustomobject]@{ RunId = 'a' }, [pscustomobject]@{ RunId = 'a' }) | Should -BeLike 'Only the first 2 messages*' } finally { $script:MaxMessagesPerRun = $keep }
+    }
+    It 'reads a time from the MCP server as UTC, in every form JSON gives it' {
+        ConvertFrom-McpTime '2026-12-18T10:00:00Z' | Should -BeLike '2026-12-18T10:00:00*'
+        ConvertFrom-McpTime '2026-12-18T10:00:00' | Should -BeLike '2026-12-18T10:00:00*'
+        ConvertFrom-McpTime '2026-12-18T14:00:00+04:00' | Should -BeLike '2026-12-18T10:00:00*'
+        ConvertFrom-McpTime ('{"t":"2026-12-18T10:00:00Z"}' | ConvertFrom-Json).t | Should -BeLike '2026-12-18T10:00:00*'
+        ConvertFrom-McpTime $null | Should -Be ''
+    }
+    It 'masks sign-in details and headers that the MCP server lists' {
+        $typed = Format-McpSessionInput -Session ([pscustomobject]@{ inputs = @([pscustomobject]@{ type = 'authentication'; value = 'made-up'; displayName = 'made-up' }, [pscustomobject]@{ type = 'keyword'; value = 'phishing'; displayName = '' }) }) -Tags @()
+        $typed | Should -Be 'authentication: [masked]; keyword: phishing'
+        Format-SessionInput @([pscustomobject]@{ kind = 'authentication'; value = 'made-up'; displayName = 'made-up' }) | Should -Be 'authentication=[masked]'
+        $tagged = Format-McpSessionInput -Session ([pscustomobject]@{ inputs = @(); displayName = '' }) -Tags @('input:custom-header=made-up', 'input:keyword=phishing')
+        $tagged | Should -Not -Match 'made-up'
+        $tagged | Should -Match 'Keyword: phishing'
+    }
+    It 'writes dates the same way in every Windows region' {
+        $path = Join-Path $PSScriptRoot '..\Perception-Operation-Console.ps1'
+        foreach ($name in 'da-DK', 'th-TH') {
+            $job = Start-ThreadJob -ScriptBlock { [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo($using:name); . $using:path; '{0:yyyy-MM-ddTHH:mm:ss}' -f [datetime]::new(2026, 1, 2, 3, 4, 5) }
+            $job | Receive-Job -Wait -AutoRemoveJob | Should -Be '2026-01-02T03:04:05'
+        }
+    }
+}
+
+Describe 'Session record' {
+    It 'shows its times as UTC, and what could not be read' {
+        Mock Get-ScopeSkipReason { '' }
+        Mock Invoke-Graph { [pscustomobject]@{ id = 's1'; createdDateTime = [datetime]::new(2026, 12, 18, 9, 0, 0, [DateTimeKind]::Utc) } }
+        Mock Get-GraphAll { throw 'Forbidden' }
+        $rows = @(Get-SessionRecordRows -SessionId 's1')
+        ($rows | Where-Object Field -EQ 'CreatedDateTime').Value | Should -Be '2026-12-18T09:00:00.000Z'
+        @($rows | Where-Object Field -EQ 'Not read').Value | Should -Contain 'inputs: Forbidden'
+    }
+}
+
+Describe 'Sign-ins' {
+    It 'reads when a token expires, and nothing from one it cannot read' {
+        $part = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"exp":1800000000}')).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        Get-TokenExpiry "x.$part.y" | Should -Be ([datetimeoffset]::FromUnixTimeSeconds(1800000000).UtcDateTime)
+        Get-TokenExpiry 'opaque' | Should -BeNullOrEmpty
+    }
+    It 'gives running work the token the window has renewed' {
+        $script:TokenBox = [hashtable]::Synchronized(@{ Token = 'first' })
+        try {
+            Get-BackgroundToken | Should -Be 'first'
+            $script:TokenBox.Token = 'second'
+            Mock Invoke-RestMethod { [pscustomobject]@{ value = 1 } }
+            $null = Invoke-Graph -Uri 'https://graph.microsoft.com/v1.0/x'
+            Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $Headers.Authorization -eq 'Bearer second' }
+        } finally { $script:TokenBox = $null }
+    }
+    It 'puts the saved sign-in back when signing in to another tenant fails' {
+        $keep = $script:SavedSignInPath
+        $script:SavedSignInPath = Join-Path $TestDrive 'mg.authrecord.json'
+        try {
+            '{"tenantId":"aaaaaaaa-0000-0000-0000-000000000000"}' | Set-Content -LiteralPath $script:SavedSignInPath
+            Mock Invoke-GraphSignIn { throw 'cancelled' }
+            { Connect-GraphSession -Connect @{ TenantId = 'bbbbbbbb-0000-0000-0000-000000000000' } } | Should -Throw 'cancelled'
+            Get-Content -Raw -LiteralPath $script:SavedSignInPath | Should -Match 'aaaaaaaa'
+        } finally { $script:SavedSignInPath = $keep }
+    }
+}
+
+Describe 'Console messages' {
+    BeforeAll {
+        $script:NewUi = {
+            Add-Type -AssemblyName PresentationFramework
+            Initialize-ToneConverter
+            Set-ConsoleTheme 'Light'
+            $w = New-ConsoleWindow $script:MainXaml
+            $u = Get-NamedElements -Window $w -Xaml $script:MainXaml
+            $u['Window'] = $w
+            $u
+        }
+        $script:Sta = [Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA'
+    }
+    AfterEach { $script:Ui = $null; $script:DataErrors = @{}; $script:RefreshPending = $null }
+
+    It 'searches for text with brackets and other wildcard characters as typed' {
+        $rows = @([pscustomobject]@{ A = 'port [443' }, [pscustomobject]@{ A = 'other' })
+        @(Select-MatchingRows -Rows $rows -Text '[4').Count | Should -Be 1
+        @(Select-MatchingRows -Rows $rows -Text '*').Count | Should -Be 0
+        @(Select-MatchingRows -Rows $rows -Text 'PORT').Count | Should -Be 1
+    }
+    It 'says why a list is empty or not up to date' {
+        $script:RefreshPending = [Collections.Generic.HashSet[string]]::new([string[]]@('sessions'))
+        $script:DataErrors = @{ inventory = 'Forbidden' }
+        Get-ListCountText -Name 'sessions' -Total 0 -Text '0 of 0 sessions' | Should -Be 'Loading...'
+        Get-ListCountText -Name 'sessions' -Total 3 -Text '3 of 3 sessions' | Should -Be '3 of 3 sessions'
+        Get-ListCountText -Name 'inventory' -Total 0 -Text '0 agents' | Should -Be 'Not available: Forbidden'
+        Get-FreshnessText -Saved @{} -Pending 2 | Should -Be 'Refreshing...'
+        Get-FreshnessText -Saved @{} -Pending 0 -Failed 1 -Now (Get-Date '2026-03-04 10:30') | Should -Be 'Updated 10:30, 1 not read'
+    }
+    It 'names the work that should not be cut off' {
+        $keep = $script:Work
+        try {
+            $script:Work = [Collections.Generic.List[object]]::new()
+            Get-UnfinishedText | Should -BeNullOrEmpty
+            $script:Work.Add([pscustomobject]@{ Label = 'evidence pack (collect-7-days)' })
+            Get-UnfinishedText | Should -BeLike '*evidence pack*'
+            $script:Work.Add([pscustomobject]@{ Label = $script:StartLabel })
+            Get-UnfinishedText | Should -BeLike '*billed*'
+        } finally { $script:Work = $keep }
+    }
+    It 'delivers a failed sign-in to the work that needed it' {
+        $keep = $script:Work, $script:Ui
+        try {
+            $script:Work = [Collections.Generic.List[object]]::new(); $script:Ui = $null; $script:Got = $null
+            Mock Get-GraphAccessToken { throw 'No network' }
+            Mock Write-ConsoleLog { }
+            { Start-ConsoleWork -Label 'x' -Command 'Get-Date' -OnDone { param($out, $err) $null = $out; $script:Got = $err } } | Should -Not -Throw
+            $null = $script:Work[0].Job | Wait-Job -Timeout 20
+            Update-ConsoleWork
+            $script:Got | Should -BeLike '*No network*'
+        } finally { $script:Work, $script:Ui = $keep }
+    }
+    It 'records a start under its own playbook, and tells its outcome when the window has been closed' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        $script:Ui = & $script:NewUi
+        Mock Write-ConsoleLog { }
+        Mock Show-LaterMessage { }
+        Mock Add-ConsoleRun { }
+        $window = New-ConsoleWindow $script:RunXaml
+        $x = Get-NamedElements -Window $window -Xaml $script:RunXaml; $x['Window'] = $window; $x['Starting'] = $true
+        $context = @{ Window = $x; Playbook = 'Triage alert'; What = 'Alert id: a1' }
+        Show-StartResult -Problem 'Forbidden' -Context $context
+        $x['Starting'] | Should -BeFalse
+        $x.RunStart.IsEnabled | Should -BeTrue
+        Should -Invoke Show-LaterMessage -Times 1 -Exactly -ParameterFilter { $Text -like 'Triage alert*was not started: Forbidden' }
+        Show-StartResult -Problem "Perception did not confirm the start: x. $($script:UnconfirmedStart)" -Context $context
+        $x.RunStart.IsEnabled | Should -BeFalse
+        $x['Unconfirmed'] | Should -Not -BeNullOrEmpty
+        Show-StartResult -Result ([pscustomobject]@{ SessionId = 's-1'; Status = 'running'; Link = 'https://security.microsoft.com/perception/session/s-1' }) -Context $context
+        Should -Invoke Add-ConsoleRun -Times 1 -Exactly -ParameterFilter { $Playbook -eq 'Triage alert' -and $InputText -eq 'Alert id: a1' }
     }
 }

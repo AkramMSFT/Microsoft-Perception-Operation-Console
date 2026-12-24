@@ -60,6 +60,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture
 $script:Console = Join-Path (Split-Path $PSScriptRoot -Parent) 'Perception-Operation-Console.ps1'
 $script:DataRoot = Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME '.local/share' }) 'Perception-Operation-Console'
 $oldDataRoot = Join-Path (Split-Path -Parent $script:DataRoot) 'Perception-Audit-Console'
@@ -147,7 +148,7 @@ function ConvertTo-TenantRow {
     param([object]$Pack)
     $m = $Pack.Manifest
     if (-not $m) {
-        return [pscustomobject]@{ Tenant = $Pack.Name; TenantId = ''; Account = ''; CollectedUtc = ''; Days = ''; SourcesOk = 0; SourcesFailed = 0; SourcesSkipped = 0; Sessions = 0; Agents = 0; Integrity = ''; Error = $Pack.Error }
+        return [pscustomobject]@{ Tenant = $Pack.Name; TenantId = ''; Account = ''; CollectedUtc = ''; Days = ''; SourcesOk = 0; SourcesPartial = 0; SourcesFailed = 0; SourcesSkipped = 0; Sessions = 0; Agents = 0; Integrity = ''; Error = $Pack.Error }
     }
     $sources = @($m.sources)
     [pscustomobject]@{
@@ -156,9 +157,10 @@ function ConvertTo-TenantRow {
         Account        = [string]$m.account
         CollectedUtc   = if ($m.finishedUtc -is [datetime]) { $m.finishedUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { [string]$m.finishedUtc }
         Days           = if ($m.parameters -and $m.parameters.PSObject.Properties['Days']) { $m.parameters.Days } else { '' }
-        SourcesOk      = @($sources | Where-Object Status -EQ 'ok').Count
+        SourcesOk      = @($sources | Where-Object Status -In 'ok', 'estimate').Count
+        SourcesPartial = @($sources | Where-Object Status -EQ 'partial').Count
         SourcesFailed  = @($sources | Where-Object Status -EQ 'failed').Count
-        SourcesSkipped = @($sources | Where-Object { $_.Status -notin 'ok', 'failed' }).Count
+        SourcesSkipped = @($sources | Where-Object Status -EQ 'skipped').Count
         Sessions       = Get-CsvRowCount -Folder $Pack.Folder -File 'perception-sessions.csv'
         Agents         = Get-CsvRowCount -Folder $Pack.Folder -File 'hunting-perception-agent-inventory.csv'
         Integrity      = Test-PackIntegrity -Folder $Pack.Folder -Manifest $m
@@ -256,6 +258,10 @@ $names = if ($TenantList) { @(Read-TenantList $TenantList) } else { @() }
 $root = if ($OutDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir) } else { Join-Path (Join-Path $script:DataRoot 'packs') ('multi-tenant-{0:yyyyMMdd-HHmmss}' -f (Get-Date)) }
 $null = New-Item -ItemType Directory -Force -Path $root
 $packRoot = Join-Path $root 'packs'
+# Files of an earlier run would be merged as if this run had collected them.
+foreach ($used in @($packRoot, (Join-Path $root 'merged') | Where-Object { (Test-Path -LiteralPath $_) -and (Get-ChildItem -LiteralPath $_ -Force | Select-Object -First 1) })) {
+    throw "$used is not empty. Choose a new or empty folder with -OutDir."
+}
 
 if ($PSCmdlet.ParameterSetName -eq 'Merge') {
     $packs = @(Resolve-PackInput -Paths $Pack -Names $names -WorkDir $packRoot)
@@ -264,8 +270,11 @@ if ($PSCmdlet.ParameterSetName -eq 'Merge') {
     $tenants = @(Get-UniqueTenant $tenants)
     if (-not $tenants) { throw 'Give the tenants with -TenantId or -TenantList, or merge existing packs with -Pack.' }
     $pwsh = (Get-Process -Id $PID).Path
+    $number = 0
     $packs = foreach ($t in $tenants) {
-        $folder = Join-Path $packRoot (Get-SafeName $t.Name)
+        $number++
+        # Numbered, because two names can become the same folder name.
+        $folder = Join-Path $packRoot ('{0:00}-{1}' -f $number, (Get-SafeName $t.Name))
         Write-Host ''
         Write-Host ("[{0}] Collecting {1} days. Sign in to this tenant when asked." -f $t.Name, $Days) -ForegroundColor Cyan
         # Shown as it runs, not captured: the sign-in prompt and the progress of each source come from here.
@@ -281,7 +290,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Merge') {
 $merged = Join-Path $root 'merged'
 $rows = Merge-TenantPacks -Packs $packs -OutDir $merged
 Write-Host ''
-$rows | Format-Table Tenant, SourcesOk, SourcesFailed, SourcesSkipped, Sessions, Agents, Integrity, Error -AutoSize | Out-Host
+$rows | Format-Table Tenant, SourcesOk, SourcesPartial, SourcesFailed, SourcesSkipped, Sessions, Agents, Integrity, Error -AutoSize | Out-Host
 $result = $merged
 if ($Zip) {
     $result = "$merged.zip"

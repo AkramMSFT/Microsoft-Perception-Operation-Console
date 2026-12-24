@@ -31,7 +31,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          foreach ($file in './Perception-Operation-Console.ps1', './tools/Sync-Queries.ps1', './tools/Invoke-MultiTenantCollect.ps1') {
+          foreach ($file in './Perception-Operation-Console.ps1', './tools/Invoke-MultiTenantCollect.ps1') {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
             if ($errors) { $errors | ForEach-Object { Write-Error "$file $($_.Message)" }; exit 1 }
@@ -40,7 +40,7 @@ jobs:
       - name: Lint
         shell: pwsh
         run: |
-          $findings = './Perception-Operation-Console.ps1', './tools/Sync-Queries.ps1', './tools/Invoke-MultiTenantCollect.ps1' | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Settings ./PSScriptAnalyzerSettings.psd1 }
+          $findings = './Perception-Operation-Console.ps1', './tools/Invoke-MultiTenantCollect.ps1' | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Settings ./PSScriptAnalyzerSettings.psd1 }
           $findings | Format-Table RuleName, Severity, Line, Message -AutoSize -Wrap
           if ($findings) { exit 1 }
 

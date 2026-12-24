@@ -40,28 +40,36 @@ Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downlo
 
 | Page | What it shows | What you can do |
 |---|---|---|
-| Home | Sessions and how many a person started, the people who ran agents, model and tool calls with failures, agents with active risk indicators, MCP and API clients, playbooks with the sessions that ran them (select the card to load them), and changes made by agents, then the work per agent | Select a card to open the page behind it; choose the period at the top |
+| Home | Sessions and how many a person started, model and tool calls with failures, agents with active risk indicators, MCP and API clients, playbooks, changes made by agents, and the work per agent | Select a card to open the page behind it; choose the period at the top |
 | Sessions | Every session in the period: start, minutes, who started it, and after Load playbooks the playbook it ran, how it was started, its status and its named inputs (such as the threat intelligence article), agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter by how it was started, export, open a session, or open it in Defender |
-| Session window | Summary (the session's numbers, and its record and agent runs when `Perception.Read.All` is consented), Timeline (every observability record, tool run with its input, Graph request and sign-in, filterable by source), Tools, Transcript (every agent message, tool request with its arguments, and tool output, with the selected message in full below; choose Approvals for each approval request with the reply, the decision, and the user id of the person who gave it) | Open in Defender, export the timeline or transcript, filter the transcript by message type and hide usage markers, save the session's evidence pack (with the transcript once it has been loaded) |
-| Agents | Each Perception agent from the Agent 365 registry: coverage, active risk indicators, platform, lifecycle, agent user, events and tool calls in 30 days; the panel beside the list shows the selected agent's identity, risk and activity, then every field | Search, export, jump to the agent's activity or sessions |
+| Session window | Summary, Timeline (every observability record, tool run with its input, Graph request and sign-in), Tools, Outputs, and Transcript (every agent message, tool request with its arguments, and tool output; choose Approvals for each approval request, the decision and the user id of the person who gave it) | Open in Defender, search, export the rows shown, save the session's evidence pack (with the transcript once it has been loaded) |
+| Agents | Each Perception agent from the Agent 365 registry: coverage, active risk indicators, platform, lifecycle, agent user, events and tool calls, always for the last 30 days; the panel beside the list shows the selected agent's details | Search, export, open the agent's activity, risks or sessions |
 | Playbooks | Every Perception playbook, whether it can be run from the console and if not why, its agents and inputs, and how many sessions in the period ran it, started by a person or automatically; read from the Perception MCP server after a browser sign-in and from the Perception API, plus the playbooks only the Defender portal offers | Load playbooks, search, its sessions, open in Defender, export; in Run mode, Run playbook... |
-| Approvals | Requests from agents that wait for a person, longest wait first: each approval request with no reply yet in the sessions Perception lists as waiting for input, with the agent, playbook, session and how long it has waited, and the request in full below. Read from the Perception MCP server with its read tools only, after a browser sign-in; the console does not answer requests | Check now, search, open in Defender to answer the request there, details, export |
-| Activity | One view at a time: risk indicators per agent with their evidence, all tool calls per agent from the Agent 365 observability records, what each agent worked on (incidents, alerts, articles, devices, files, IP addresses, users, emails) with their names, failed tool calls with the Graph object each was about, objects each agent touched through Microsoft Graph with their name and real type and whether each request worked, Defender data tool calls with their inputs (last 2 days at most), Defender data tools per agent, actions beyond tools, Microsoft Graph requests, sign-ins, Perception API calls, MCP and API clients | Choose the view and an agent, search, export; on All tool calls per agent, double-click a row (or Calls...) for each call with its session, and open the session from there |
-| Changes | Whether each agent only read or also changed something, the actions agents submitted or decided and the Web App Pen Test plans they recorded as approved, with who decided them and whether they changed Azure, changes made by agents in Entra, Conditional Access, PIM and Intune, Conditional Access policies agents created, changed or deleted, agent setup and role changes, and who set up the Perception pay-as-you-go entitlement or changed Azure budgets | Choose the view and an agent, search, export |
+| Approvals | Requests from agents that wait for a person, longest wait first, with the agent, playbook, session, how long it has waited and the request in full. Read from the Perception MCP server after a browser sign-in; the console does not answer requests | Check now, search, open in Defender to answer there, details, export |
+| Activity | One view at a time: tool calls per agent, failed calls and why, what each agent worked on (incidents, alerts, devices, users and more, by name), objects touched through Microsoft Graph, Defender data tool calls with their inputs (last 2 days at most), risk indicators with their evidence, sign-ins, API calls, and MCP and API clients | Choose the view and an agent, search, export; in All tool calls per agent, double-click a row for each call and its session |
+| Changes | Whether each agent only read or also changed something; actions agents submitted or decided, and who approved them; changes in Entra, Conditional Access, PIM and Intune; agent setup and role changes; and Perception billing setup and Azure budgets | Choose the view and an agent, search, export |
 | Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
 
-The console works in one tenant at a time, named in the title bar and in **Tenant** at the top. The list holds the tenants signed in to on this computer; choose one, or **Add tenant...** to type a tenant id or domain. The console then asks to confirm, closes, and opens again for that tenant, so nothing from one tenant is shown beside another's, and work in progress is stopped. A tenant signed in to before opens without a new sign-in; otherwise sign in in the window that opens, with an account that has access there. Run mode and `-DeviceCode` carry over; a console started with `-ClientId` opens other tenants with Microsoft Graph Command Line Tools. The list is kept in `%LOCALAPPDATA%\Perception-Operation-Console\tenants.json`: each tenant's id, name, default domain, account and when it was last used, and no tokens.
+**Tenants.** The console works in one tenant at a time, named in the title bar and under **Tenant** at the top. Choose another there, or **Add tenant...** to type a tenant id or domain: the console asks to confirm, closes, and opens again for that tenant, so data of two tenants is never shown together. Run mode and `-DeviceCode` carry over; `-ClientId` does not. `tenants.json` in the data folder keeps each tenant's id, name, default domain, account and last use, and no tokens.
 
-Session inputs that hold sign-in details or request headers (the Web App Pen Test Agent's `authentication` and `customHeader`), and any input value that reads like a credential, are shown and saved as `[masked]`. On the objects view, names the Defender exposure graph does not have are read from Microsoft Graph when you can read the directory; the NameSource column says which. Column headers are readable names, status and risk values show as coloured labels, and text too long for its column is cut short and shown in full when you point at it. Right-click a row for the page's actions on it, such as Details or Its sessions, and to copy a value or the whole row. Home cards are coloured by what they show: red when an agent has an active risk indicator, amber when calls failed, agents changed something or clients reach Perception from outside the portals, green when a check came back clean. The console follows the Windows light or dark app setting. The moon or sun button at the top offers **Light**, **Dark** and **Use Windows setting**; a choice applies at once, without closing the console or reading anything again, and is kept in `%LOCALAPPDATA%\Perception-Operation-Console\settings.json`. Select a column header to sort by it, and select it again to reverse the order. Numbers sort by value and blanks stay last; the sort holds while you search, change the agent or refresh, and an export keeps the order shown.
+**Lists.** Select a column header to sort, and again to reverse the order; an export keeps the order shown. Right-click a row for the page's actions on it, and to copy a value or the row. Text cut short is shown in full when you point at it.
 
-Every action and piece of work is written to `%LOCALAPPDATA%\Perception-Operation-Console\logs\console-<date>.log` (labels, counts and errors, no tenant data beyond them); an action that fails says why in a message box. Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. The console keeps the last results of Home, Sessions and Agents for each tenant and period in `%LOCALAPPDATA%\Perception-Operation-Console\saved`, in files Windows encrypts so that only your Windows account on this computer can read them. When it opens or the period changes, it shows those at once, with **Saved results from** and the time at the top, and replaces them as each query returns. A query that fails leaves its saved results on screen and says so in the status bar. Start the console with `-NoSavedResults` to keep nothing on this computer and delete what was kept, or delete the folder. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
+**Masked values.** Session inputs that hold sign-in details or request headers (the Web App Pen Test Agent's `authentication` and `customHeader`), and any input value that reads like a credential, are shown and saved as `[masked]`.
+
+**Light and dark.** The console follows Windows; the moon or sun button at the top changes it.
+
+**Saved results.** The last results of Home, Sessions and Agents are kept for each tenant and period, in files Windows encrypts for your account on this computer. The console shows them when it opens, with **Saved results from** and the time, and replaces them as each query returns. `-NoSavedResults` keeps nothing and deletes what was kept.
+
+**Evidence packs.** **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`.
+
+The data folder is `%LOCALAPPDATA%\Perception-Operation-Console`. Its `logs` folder records each action with labels, counts and errors. Times of records are UTC; the time of the last update at the top is local.
 
 ## Requirements
 
 - PowerShell 7 (`winget install Microsoft.PowerShell`). The console needs Windows; `-Collect` and `-Session` run anywhere PowerShell 7 does.
 - The `Microsoft.Graph.Authentication` module. The tool installs version 2.39.0 for the current user when it is missing.
 - A user with Defender Advanced Hunting access, and for the other sources the roles under [Permissions](#permissions).
-- No app registration. The tool signs in as you through Microsoft Graph Command Line Tools, as Agent 365 Bulk Actions does.
+- No app registration. The tool signs in as you through Microsoft Graph Command Line Tools.
 
 ## Quick start
 
@@ -105,7 +113,7 @@ Delegated Microsoft Graph permissions, requested only for the sources a run need
 | `AuditLog.Read.All` | Entra sign-ins and directory audits |
 | `AuditLogsQuery.Read.All` | The Purview audit search |
 
-The session transcript comes from the Perception MCP server, which takes a token for a different resource: `Perception.Operate.All` on the Security Copilot API (`https://api.securitycopilot.microsoft.com`). The tool gets it with a second sign-in in the browser, through Microsoft Graph Command Line Tools or your own app registration (`-ClientId`). Whether this permission needs administrator approval depends on the tenant's consent policy; where it does and none has been given, the transcript is reported as not available and everything else still runs. The tool calls only the MCP server's read tools; starting or stopping a session is refused in the code.
+The session transcript comes from the Perception MCP server, which takes a token for a different resource: `Perception.Operate.All` on the Security Copilot API (`https://api.securitycopilot.microsoft.com`). The tool gets it with a second sign-in in the browser, through the same app as the first. Whether this permission needs administrator approval depends on the tenant's consent policy; where it does and none has been given, the transcript is reported as not available and everything else still runs. The tool calls only the MCP server's read tools; only [Run mode](#run-mode) also calls the one that starts a session.
 
 This sign-in, and the Azure sign-in for Run mode, is asked for once. It is then saved in `%LOCALAPPDATA%\Perception-Operation-Console\signin`, in a file Windows encrypts so that only your Windows account on this computer can read it, and later loads, transcripts and console restarts refresh it without a browser page until the tenant's sign-in policy ends it. `-SignIn` clears it, and so does deleting the folder.
 
@@ -160,11 +168,11 @@ Perception works inside one tenant, and so does each evidence pack. For an organ
 - A tenant that fails does not stop the others. It is listed with the reason, and the script ends with exit code 1.
 - The run is read-only in every tenant.
 
-The output folder holds `packs/<tenant>/`, each tenant's pack unchanged, and `merged/`:
+The output folder must be new or empty. It holds `packs/<number>-<tenant>/`, each tenant's pack unchanged, and `merged/`:
 
 | File | Content |
 |---|---|
-| `tenants.csv` | One row per tenant: account, collection time, days, sources ok, failed and skipped, sessions, agents, whether every file still matches its pack's SHA-256, and any error |
+| `tenants.csv` | One row per tenant: account, collection time, days, sources ok, partial, failed and skipped, sessions, agents, whether every file still matches its pack's SHA-256, and any error |
 | `tenant-sources.csv` | Every tenant's `_summary.csv`, with the tenant |
 | `<source>.csv` | Each source from every tenant in one file, with `Tenant` and `TenantId` as the first columns |
 | `manifest.json` | The tenants, the SHA-256 of each pack's manifest, and the SHA-256 of every merged file |
@@ -213,10 +221,8 @@ The pack measures what drives it:
 | Graph beta `/servicePrincipals`, `/users` | Agent identities, agent users, owners, sponsors |
 | Graph beta `/auditLogs/signIns`, v1.0 `/auditLogs/directoryAudits` | Sign-ins, changes to each agent, and changes made by each agent when the workspace has no audit tables |
 | Graph `POST /v1.0/security/auditLog/queries` | Agent setup, trigger and role records, and optionally tool runs, up to 180 days |
-| Perception MCP server `https://perception.microsoft.com/mcp` | The session transcript (`list_agent_runs`, `get_agent_run_messages`) and summary (`get_session_summary`); read tools only |
-| GitHub `api.github.com` | Whether this copy is the latest, at most once a day |
-
-The queries in `queries/` are a copy of `queries/10-perception` in the AI-Agent-Security-Hunting library, which the Perception auditing and logging guide documents. `tools/Sync-Queries.ps1 -Library <path> -Check` reports any difference.
+| Perception MCP server `https://perception.microsoft.com/mcp` | The session transcript (`list_agent_runs`, `get_agent_run_messages`), summary, playbooks and waiting requests; in Run mode also `start_session` |
+| GitHub `api.github.com`, and `github.com` for an update | Whether this copy is the latest, at most every four hours |
 
 ## Parameter reference
 
@@ -231,11 +237,11 @@ The queries in `queries/` are a copy of `queries/10-perception` in the AI-Agent-
 | `-Skip <sources>` | Collect | Any of `Hunting`, `Sessions`, `Identities`, `SignIns`, `DirectoryAudits`, `Audit`, comma-separated |
 | `-IncludeToolRunsFromAudit` | Collect | Add the agents' tool runs from the audit log, for periods older than 30 days |
 | `-DownloadOutputs` | Collect | Save every session's output files |
-| `-MaxSessions`, `-MaxSignInsPerAgent` | Collect | Caps (500 and 2000) |
+| `-MaxSessions`, `-MaxSignInsPerAgent` | Collect | The most to read (500 and 2000). A source that reaches its limit is marked `partial` |
 | `-RateCard <file>` | Collect | Price per agent outcome for an estimated cost |
 | `-NoOutputs` | Session | Do not save the session's output files |
 | `-Transcript` | Session | Add the transcript and summary from the Perception MCP server (a browser sign-in) |
-| `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
+| `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes (a new or empty folder), and whether to zip it |
 | `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
 | `-AllowRun` | Gui | Run mode: the Playbooks page can start sessions from playbooks, and running sessions can be stopped; asks for `Perception.Manage.All` |
 | `-NoSavedResults` | Gui | Keep no query results on this computer, and delete the ones kept |
