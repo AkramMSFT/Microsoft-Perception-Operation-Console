@@ -1,0 +1,26 @@
+// The Perception sessions a user started soon after signing in from one client: the sessions counted in SessionsStartedAfter of perception-mcp-clients.kql, one row per session with the last sign-in before it
+// No record names the client that started a session, so this is a time correlation: a session the same user started in a portal within followMinutes of the sign-in is listed too
+let window = 30d;
+let followMinutes = 60;
+let userName = "";
+let applicationId = "";
+let securityCopilotApi = "bb3d68c2-d09e-4455-94a0-e323996dbaa3";
+let signIns = EntraIdSignInEvents
+| where Timestamp > ago(window) and ErrorCode == 0
+| where tostring(column_ifexists("ResourceId", "")) == securityCopilotApi or ResourceDisplayName == "Security Copilot API"
+| where isnotempty(AccountUpn) and not(AccountUpn startswith "SecurityCopilotAgentUser-")
+| where isempty(userName) or AccountUpn =~ userName
+| where isempty(applicationId) or tostring(ApplicationId) =~ applicationId
+| project SignIn = Timestamp, Upn = tolower(AccountUpn);
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "InvokeAgent"
+| extend d = RawEventData
+| where tostring(d.TargetAgentName) startswith "Global.Microsoft.Defender." and tostring(d.UserId) has "@"
+| where isempty(userName) or tostring(d.UserId) =~ userName
+| project Invoked = Timestamp, Upn = tolower(tostring(d.UserId)), SessionId = tostring(d.SessionIdentity), Agent = replace_regex(replace_string(tostring(d.TargetAgentName), "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2")
+| join kind=inner signIns on Upn
+| where Invoked between (SignIn .. (SignIn + followMinutes * 1m))
+| summarize SignIn = max(SignIn) by SessionId, Invoked, Agent
+| summarize Agents = make_set(Agent, 12), arg_min(Invoked, SignIn) by SessionId
+| project Started = Invoked, SessionId, SignIn, MinutesAfterSignIn = datetime_diff("minute", Invoked, SignIn), Agents
+| order by Started desc

@@ -165,7 +165,7 @@ $script:RepoApi = 'https://api.github.com/repos/AkramMSFT/Microsoft-Perception-O
 $script:RepoUrl = 'https://github.com/AkramMSFT/Microsoft-Perception-Operation-Console'
 # The queries and Start-Console.cmd this script shipped with. The update check compares only this script, so this value makes a
 # change to those files a change to the script too; a test fails until it is set to what Get-ShippedFingerprint returns.
-$script:ShippedFingerprint = '3b89dda7d4c575eb32f73ee7a22f2a2efd75067c7dc052ff92fa3ff9cb1d8fda'
+$script:ShippedFingerprint = '43eb90793cf8740ea1e38f8d983ed83488225fc4079e65fce056b499a061731f'
 
 # The Perception queries in the order they run. The inventory comes first: the identity, sign-in and directory sources need its agent ids.
 $script:CollectQueries = @(
@@ -223,7 +223,7 @@ $script:SavedSignInPath = Join-Path $HOME '.mg/mg.authrecord.json'
 function Get-RequiredScope {
     param([string]$Mode, [string[]]$Skip, [switch]$IncludeAudit, [switch]$AllowRun)
     $run = if ($AllowRun) { @($script:RunScope, $script:ThreatIntelScope) } else { @() }
-    if ($Mode -eq 'SignIn') { return @('ThreatHunting.Read.All', 'Perception.Read.All', 'Application.Read.All', 'User.Read.All', 'AuditLog.Read.All', 'AuditLogsQuery.Read.All') + $run }
+    if ($Mode -eq 'SignIn') { return @('ThreatHunting.Read.All', 'Perception.Read.All', 'Application.Read.All', 'User.Read.All', 'AuditLog.Read.All', 'AuditLogsQuery.Read.All', $script:DefenderRolesScope, $script:IncidentScope, $script:AlertScope) + $run }
     $scopes = @('ThreatHunting.Read.All')
     # The console asks only for hunting, which every page needs; the token also carries whatever else has been consented, and the
     # Coverage page shows which sources that opens. Run mode also asks for the permission that starts sessions.
@@ -240,7 +240,10 @@ function Get-RequiredScope {
 # sources that need it are skipped with the reason, instead of the whole run failing.
 $script:RunScope = 'Perception.Manage.All'
 $script:ThreatIntelScope = 'ThreatIntelligence.Read.All'
-$script:OptionalScopes = @('Perception.Read.All', 'AuditLogsQuery.Read.All', $script:RunScope, $script:ThreatIntelScope)
+$script:DefenderRolesScope = 'RoleManagement.Read.Defender'
+$script:IncidentScope = 'SecurityIncident.Read.All'
+$script:AlertScope = 'SecurityAlert.Read.All'
+$script:OptionalScopes = @('Perception.Read.All', 'AuditLogsQuery.Read.All', $script:DefenderRolesScope, $script:IncidentScope, $script:AlertScope, $script:RunScope, $script:ThreatIntelScope)
 $script:MissingScopes = @()
 
 function Test-ConsentRefusal {
@@ -883,9 +886,8 @@ function Get-OutputExtension {
     '.txt'
 }
 
-function Save-SessionOutput {
-    param([string]$Uri, [string]$Folder, [string]$BaseName)
-    $null = New-Item -ItemType Directory -Force -Path $Folder
+function Read-SessionOutput {
+    param([string]$Uri)
     $bearer = Get-BackgroundToken
     if ($bearer) {
         $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers @{ Authorization = "Bearer $bearer" } -TimeoutSec 300
@@ -896,9 +898,16 @@ function Save-SessionOutput {
         $type = "$($response.Content.Headers.ContentType.MediaType)"
         $bytes = [byte[]]$response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     }
-    $path = Join-Path $Folder ($BaseName + (Get-OutputExtension -Bytes $bytes -Type $type))
-    [IO.File]::WriteAllBytes($path, $bytes)
-    [pscustomobject]@{ Path = $path; ContentType = $type; Bytes = $bytes.Length }
+    [pscustomobject]@{ ContentType = $type; Bytes = $bytes }
+}
+
+function Save-SessionOutput {
+    param([string]$Uri, [string]$Folder, [string]$BaseName)
+    $null = New-Item -ItemType Directory -Force -Path $Folder
+    $content = Read-SessionOutput -Uri $Uri
+    $path = Join-Path $Folder ($BaseName + (Get-OutputExtension -Bytes $content.Bytes -Type $content.ContentType))
+    [IO.File]::WriteAllBytes($path, $content.Bytes)
+    [pscustomobject]@{ Path = $path; ContentType = $content.ContentType; Bytes = $content.Bytes.Length }
 }
 
 # Every file in the pack with its SHA-256, so a reader can show the evidence has not changed since it was collected.
@@ -1212,12 +1221,12 @@ function Get-PerceptionSessionWindow {
 }
 
 function Get-PerceptionSessionList {
-    param([datetime]$Start, [datetime]$End)
+    param([datetime]$Start, [datetime]$End, [switch]$WithInputs)
     $seen = @{}
     foreach ($w in (Get-PerceptionSessionWindow -Start $Start -End $End)) {
         $iso = 'yyyy-MM-ddTHH:mm:ssZ'; $inv = [cultureinfo]::InvariantCulture
         $filter = [uri]::EscapeDataString("createdDateTime ge $($w.Start.ToString($iso, $inv)) and createdDateTime le $($w.End.ToString($iso, $inv))")
-        foreach ($s in (Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions?`$filter=$filter&`$top=100")) {
+        foreach ($s in (Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions?`$filter=$filter$(if ($WithInputs) { '&$expand=inputs' })&`$top=100")) {
             if ($s.id -and -not $seen.ContainsKey("$($s.id)")) { $seen["$($s.id)"] = $true; $s }
         }
     }
@@ -1828,6 +1837,7 @@ function Get-PlaybookTitle {
     param([string]$Key, [hashtable]$Names = @{})
     if (-not $Key) { return '' }
     if ($Names[$Key]) { return $Names[$Key] }
+    if ($Key -eq $script:InvestigateKey) { return 'Investigate attack' }
     $known = $script:PortalPlaybooks | Where-Object UniqueName -EQ $Key | Select-Object -First 1
     if ($known) { return $known.Playbook }
     $words = $Key -replace '-', ' '
@@ -2197,7 +2207,7 @@ function Get-RunInputChoices {
         }
         if ($Kind -eq 'defenderIncidentId') {
             try {
-                foreach ($i in @(Get-GraphAll -Uri "$script:GraphV1/security/incidents?`$filter=createdDateTime ge $stamp&`$orderby=createdDateTime desc&`$top=100&`$select=id,displayName,severity,createdDateTime" -Max 300)) {
+                foreach ($i in @(Get-DefenderIncidents -Since $since -Max 300)) {
                     & $add $i.id ('Incident {0}: {1} ({2}, {3})' -f $i.id, $i.displayName, $i.severity, (& $day $i.createdDateTime)) (& $day $i.createdDateTime)
                 }
             } catch {
@@ -2437,8 +2447,7 @@ function Get-OutputText {
     $text
 }
 
-# Session rows from the observability records with the playbook, start method, status and inputs added where the MCP server
-# returned the session.
+# Session rows with the playbook, start method, status and inputs added where Perception returned the session.
 function Merge-SessionPlaybook {
     param([object[]]$Rows, [object[]]$McpSessions)
     $byId = @{}; foreach ($m in @($McpSessions | Where-Object { $_ })) { $byId["$($m.SessionId)".ToLowerInvariant()] = $m }
@@ -2448,6 +2457,70 @@ function Merge-SessionPlaybook {
         foreach ($p in $r.PSObject.Properties) { if (-not $o.Contains($p.Name)) { $o[$p.Name] = $p.Value } }
         [pscustomobject]$o
     }
+}
+
+# Whether a session is still going on. A session waiting for a person's answer is running too. notStarted with the detail
+# completed is what Perception reports when it has lost a session's state, so that is not counted.
+function Test-SessionRunning { param([string]$Status) $Status -match '^(running|notStarted)\b' -and $Status -notmatch ',\s*completed$' }
+
+function ConvertTo-LiveSessionRow {
+    param([object]$Session, [string[]]$Mine)
+    $inputs = @($Session.inputs | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ type = $_.kind; value = $_.value; displayName = $_.displayName } })
+    $r = ConvertTo-McpSessionRow ([pscustomobject]@{ id = $Session.id; status = $Session.status; statusDetail = $Session.statusDetail; displayName = $Session.displayName; tags = $Session.tags; inputs = $inputs; createdAt = $Session.createdDateTime })
+    if ($r.StartedHow -eq 'Not recorded' -and $Mine -contains $r.SessionId) { $r.StartedHow = 'Manual' }
+    $minutes = $null
+    if ("$($Session.createdDateTime)" -and "$($Session.lastModifiedDateTime)") { $minutes = [int][Math]::Max(0, ([datetime](ConvertFrom-McpTime $Session.lastModifiedDateTime) - [datetime]$r.Created).TotalMinutes) }
+    # A session that did not record how it started can name a user although no person started it.
+    $r | Add-Member -NotePropertyMembers ([ordered]@{ Playbook = Get-PlaybookTitle $r.PlaybookKey; Minutes = $minutes; StartedBy = $(if ($r.StartedHow -eq 'Manual') { "$($Session.initiatedBy.user.displayName)" } else { '' }) })
+    $r
+}
+
+# The sessions as Perception itself reports them now. The Agent 365 records behind the Sessions page arrive after the work they
+# describe, so a session that is running or has just ended is only here at first. Running sessions are also asked for on their
+# own, because one can have started before the period.
+function Get-LiveSessions {
+    param([int]$Days = 7)
+    $skip = Get-ScopeSkipReason 'Perception.Read.All'
+    if ($skip) { throw $skip }
+    $now = (Get-Date).ToUniversalTime()
+    $all = [ordered]@{}
+    foreach ($s in @(Get-PerceptionSessionList -Start $now.AddDays(-$Days).AddMinutes(10) -End $now -WithInputs)) { $all["$($s.id)"] = $s }
+    foreach ($s in @(Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions?`$filter=$([uri]::EscapeDataString("status eq 'running'"))&`$top=100")) { if ("$($s.id)" -and -not $all.Contains("$($s.id)")) { $all["$($s.id)"] = $s } }
+    $runs = @(Read-RunList -Days $Days -TenantId "$($script:ContextInfo.TenantId)")
+    # A run started here that the list leaves out is read by its id.
+    foreach ($r in @($runs | Where-Object { -not (Test-RunFinished $_.Status) -and -not $all.Contains($_.SessionId) })) {
+        try { $s = Invoke-Graph -Uri "$script:GraphBeta/security/agenticSecurity/sessions/$($r.SessionId)"; if ("$($s.id)") { $all["$($s.id)"] = $s } } catch { Write-Verbose $_.Exception.Message }
+    }
+    $mine = @($runs.SessionId)
+    foreach ($s in $all.Values) { ConvertTo-LiveSessionRow -Session $s -Mine $mine }
+}
+
+# The Sessions page rows: those from the Agent 365 records with the playbook, start method, status and inputs added, and the
+# sessions that have no such record yet. Those have no agents or counts, which is not the same as none.
+function Join-LiveSession {
+    param([object[]]$Rows, [object[]]$Live, [object[]]$McpSessions, [hashtable]$Names = @{})
+    $rows = @($Rows | Where-Object { $_ }); $live = @($Live | Where-Object { $_ })
+    $info = [ordered]@{}
+    # What Perception reports now comes last, so its status replaces the one read with the playbooks.
+    foreach ($m in @($McpSessions | Where-Object { $_ }) + $live) {
+        $id = "$($m.SessionId)".ToLowerInvariant(); $old = $info[$id]
+        $info[$id] = [pscustomobject]@{
+            SessionId = $m.SessionId; Status = $m.Status; Playbook = if ($Names["$($m.PlaybookKey)"]) { $Names["$($m.PlaybookKey)"] } else { "$($m.Playbook)" }
+            StartedHow = if ($old -and $m.StartedHow -eq 'Not recorded') { $old.StartedHow } else { $m.StartedHow }; Inputs = if ($old -and -not $m.Inputs) { $old.Inputs } else { $m.Inputs }
+        }
+    }
+    if (-not $info.Count) { return $rows }
+    $known = @($rows | ForEach-Object { "$($_.SessionId)".ToLowerInvariant() })
+    $new = foreach ($s in $live) {
+        if ($known -contains "$($s.SessionId)".ToLowerInvariant()) { continue }
+        $how = $info["$($s.SessionId)".ToLowerInvariant()].StartedHow
+        [pscustomobject][ordered]@{
+            Started = $s.Created; Minutes = $s.Minutes; StartedBy = $s.StartedBy
+            Initiation = $(if ($how -eq 'Manual') { 'Started by a user' } elseif ($how -eq 'Not recorded') { 'Not known yet' } else { 'Automated or started by another agent' })
+            Agents = ''; ToolCalls = $null; McpToolCalls = $null; SkillCalls = $null; FailedTools = $null; ModelCalls = $null; Outputs = $null; SessionId = $s.SessionId
+        }
+    }
+    @(Merge-SessionPlaybook -Rows (@($rows) + @($new)) -McpSessions @($info.Values) | Sort-Object { "$($_.Started)" } -Descending)
 }
 
 # A message's content as text: structured content is kept as JSON.
@@ -2607,6 +2680,359 @@ function Get-ApprovalRows {
                 Content       = "$($a.Content)"
             }
         }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Incidents page: Defender incidents with the Perception sessions that worked on them, and the verdict and suggested actions from
+# each session's report. Reads only. A session belongs to an incident when its input is the incident or one of its alerts.
+# ---------------------------------------------------------------------------------------------
+$script:AlertInputKinds = @('defenderAlertId', 'defenderTriageAlertId')
+$script:InvestigateKey = 'investigate-incident'
+$script:MaxIncidents = 500
+$script:MaxAlerts = 2000
+
+# Incidents created since a time, newest first. The API documents no sorting or choice of fields, and pages of 50 at most.
+function Get-DefenderIncidents {
+    param([datetime]$Since, [int]$Max = $script:MaxIncidents)
+    $stamp = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    @(Get-GraphAll -Uri "$script:GraphV1/security/incidents?`$filter=createdDateTime ge $stamp&`$top=50" -Max $Max | Sort-Object { "$(ConvertFrom-McpTime $_.createdDateTime)" } -Descending)
+}
+
+# Incidents as their alerts describe them, for a sign-in that can read alerts but not incidents.
+function ConvertFrom-AlertsToIncidents {
+    param([object[]]$Alerts)
+    $rank = @{ high = 3; medium = 2; low = 1 }
+    foreach ($g in @($Alerts | Where-Object { $_ -and "$($_.incidentId)" } | Group-Object { "$($_.incidentId)" })) {
+        $byTime = @($g.Group | Sort-Object { "$(ConvertFrom-McpTime $_.createdDateTime)" })
+        $states = @($g.Group | ForEach-Object { "$($_.status)" })
+        [pscustomobject]@{
+            id = $g.Name; displayName = "$($byTime[-1].title)"; createdDateTime = $byTime[0].createdDateTime
+            severity = "$(@($g.Group | Sort-Object { [int]$rank["$($_.severity)"] } -Descending)[0].severity)"
+            status = if (-not @($states | Where-Object { $_ -ne 'resolved' }).Count) { 'resolved' } elseif ($states -contains 'inProgress') { 'inProgress' } else { 'active' }
+        }
+    }
+}
+
+# Where a session stands, from its status. Perception reports a session that could not do its work as succeeded too, which only
+# its report shows (ConvertTo-SessionReport).
+function Get-SessionState {
+    param([string]$Status, [string]$Detail)
+    if ($Detail -eq 'waitingForInput') { return 'waiting' }
+    if (-not (Test-RunFinished $Status)) { return 'working' }
+    if ($Status -eq 'succeeded') { 'finished' } else { 'failed' }
+}
+
+function Get-IncidentQueue {
+    param([int]$Days = 7)
+    $since = (Get-Date).ToUniversalTime().AddDays(-$Days).AddMinutes(10)
+    $notes = [Collections.Generic.List[string]]::new()
+    $why = { param($e, $scope) if ("$e" -match '403|Forbidden|denied|scope|Unauthorized') { "it needs the $scope permission" } else { "$e".Split([Environment]::NewLine)[0] } }
+    $alerts = @(); $alertProblem = ''
+    $stamp = $since.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    try { $alerts = @(Get-GraphAll -Uri "$script:GraphV1/security/alerts_v2?`$filter=createdDateTime ge $stamp&`$orderby=createdDateTime desc&`$top=100&`$select=id,title,severity,status,createdDateTime,incidentId" -Max $script:MaxAlerts) }
+    catch { $alertProblem = & $why $_.Exception.Message $script:AlertScope }
+    try { $incidents = @(Get-DefenderIncidents -Since $since) }
+    catch {
+        $problem = & $why $_.Exception.Message $script:IncidentScope
+        if ($alertProblem) { throw "The incident list could not be read: $problem." }
+        $incidents = @(ConvertFrom-AlertsToIncidents $alerts)
+        $notes.Add("The incident list could not be read: $problem. Incidents are shown as their alerts describe them, with the title of the latest alert.")
+    }
+    if ($incidents.Count -ge $script:MaxIncidents) { $notes.Add("Only the newest $($script:MaxIncidents) incidents were read.") }
+    if ($alerts.Count -ge $script:MaxAlerts) { $notes.Add("Only the newest $($script:MaxAlerts) alerts were read, so a session started from an older one is not matched.") }
+
+    $sessions = @(); $known = $true
+    $skip = Get-ScopeSkipReason 'Perception.Read.All'
+    try {
+        if ($skip) { throw $skip }
+        $sessions = @(Get-PerceptionSessionList -Start $since -End (Get-Date).ToUniversalTime() -WithInputs)
+    } catch { $known = $false; $notes.Add("Sessions could not be read, so whether an agent worked on an incident is not known: $("$($_.Exception.Message)".Split([Environment]::NewLine)[0])") }
+    $rows = Join-IncidentSession -Incidents $incidents -Alerts $alerts -Sessions $sessions -SessionsKnown $known
+    if ($rows.Unmatched) {
+        $notes.Add($(if ($alertProblem) { "Alerts could not be read ($alertProblem), so $($rows.Unmatched) sessions started from an alert could not be matched to an incident." }
+                else { "$($rows.Unmatched) sessions were started from alerts of older incidents." }))
+    }
+    [pscustomobject]@{ Days = $Days; Incidents = $rows.Incidents; Note = $notes -join ' ' }
+}
+
+# One object per incident with its sessions, newest first. An incident merged into another passes its sessions on and is left out.
+function Join-IncidentSession {
+    param([object[]]$Incidents, [object[]]$Alerts, [object[]]$Sessions, [bool]$SessionsKnown = $true)
+    $merged = @{}; foreach ($i in $Incidents) { if ("$($i.redirectIncidentId)") { $merged["$($i.id)"] = "$($i.redirectIncidentId)" } }
+    $final = { param($id) $seen = @(); while ($merged["$id"] -and $seen -notcontains "$id") { $seen += "$id"; $id = $merged["$id"] }; "$id" }
+    $ofAlert = @{}; $count = @{}
+    foreach ($a in @($Alerts | Where-Object { $_ -and "$($_.incidentId)" })) { $id = & $final $a.incidentId; $ofAlert["$($a.id)"] = $id; $count[$id] = 1 + $count[$id] }
+    $found = @{}; $unmatched = 0
+    foreach ($s in @($Sessions | Where-Object { $_ })) {
+        $tag = @($s.tags | ForEach-Object { "$_" } | Where-Object { $_ -like 'playbookId=*' } | ForEach-Object { $_.Substring(11) }) | Select-Object -First 1
+        $ids = [Collections.Generic.HashSet[string]]::new()
+        foreach ($in in @($s.inputs | Where-Object { $_ })) {
+            if ("$($in.kind)" -eq 'defenderIncidentId') { [void]$ids.Add((& $final $in.value)) }
+            elseif ($script:AlertInputKinds -contains "$($in.kind)") { $id = $ofAlert["$($in.value)"]; if ($id) { [void]$ids.Add($id) } else { $unmatched++ } }
+        }
+        foreach ($id in $ids) {
+            if (-not $found.ContainsKey($id)) { $found[$id] = [Collections.Generic.List[object]]::new() }
+            $found[$id].Add([pscustomobject]@{
+                    SessionId = "$($s.id)"; PlaybookKey = "$tag"; Playbook = Get-PlaybookTitle "$tag"
+                    State = Get-SessionState -Status "$($s.status)" -Detail "$($s.statusDetail)"; Status = (@("$($s.status)", "$($s.statusDetail)") | Where-Object { $_ }) -join ', '
+                    Created = ConvertFrom-McpTime $s.createdDateTime
+                })
+        }
+    }
+    $rows = @(foreach ($i in @($Incidents | Where-Object { $_ -and -not "$($_.redirectIncidentId)" -and "$($_.status)" -ne 'redirected' })) {
+            $id = "$($i.id)"
+            [pscustomobject]@{
+                Id = $id; Title = "$($i.displayName)"; Severity = "$($i.severity)"; Status = "$($i.status)"; AssignedTo = "$($i.assignedTo)"
+                Classification = $(if ("$($i.classification)" -in '', 'unknown') { '' } else { Get-ColumnHeader "$($i.classification)" })
+                Created = ConvertFrom-McpTime $i.createdDateTime; Alerts = [int]$count[$id]
+                Link = $(if ("$($i.incidentWebUrl)" -match '^https://security\.microsoft\.com/') { "$($i.incidentWebUrl)" } else { "https://security.microsoft.com/incident2/$([uri]::EscapeDataString($id))/overview" })
+                Sessions = @($found[$id] | Where-Object { $_ } | Sort-Object Created -Descending); SessionsKnown = $SessionsKnown
+            }
+        })
+    [pscustomobject]@{ Incidents = $rows; Unmatched = $unmatched }
+}
+
+# What agents did on an incident, the session that says so, and why when it needs a person. A session that failed, or that ended
+# without doing its work, never counts as an incident being looked after. A full investigation is preferred to a triaged alert.
+function Get-IncidentWork {
+    param([object]$Incident, [hashtable]$Reports = @{})
+    $answer = { param($Work, $Session, $Report, $Reason) [pscustomobject]@{ Work = $Work; Session = $Session; Report = $Report; Reason = "$Reason" } }
+    if (-not $Incident.SessionsKnown) { return (& $answer 'Not known' $null $null 'The Perception sessions could not be read.') }
+    $all = @($Incident.Sessions)
+    foreach ($s in $all) { if ($s.State -eq 'waiting') { return (& $answer 'Waiting for a person' $s $null 'The agent asked a question or for an approval. Answer it in the Defender portal.') } }
+    foreach ($s in $all) { if ($s.State -eq 'working') { return (& $answer 'Working' $s $null '') } }
+    $weak = $null
+    foreach ($s in @($all | Where-Object State -EQ 'finished' | Sort-Object @{ Expression = { $_.PlaybookKey -ne $script:InvestigateKey } }, @{ Expression = 'Created'; Descending = $true })) {
+        $r = $Reports[$s.SessionId]
+        if (-not $r) { return (& $answer 'Finished' $s $null 'Its report has not been read yet.') }
+        if ($r.Error) { return (& $answer 'Finished' $s $r "Its report could not be read: $($r.Error)") }
+        if (-not $r.Problem) { return (& $answer 'Report ready' $s $r '') }
+        if (-not $weak) { $weak = & $answer $(if ($r.Outputs) { 'Did not finish' } else { 'No report' }) $s $r $r.Problem }
+    }
+    if ($weak) { return $weak }
+    if ($all) { return (& $answer 'Did not finish' $all[0] $null "The session ended as $($all[0].Status).") }
+    & $answer 'No agent yet' $null $null ''
+}
+
+function Test-IncidentOpen { param([object]$Row) "$($Row.IncidentStatus)" -ne 'Resolved' }
+
+# Open incidents that wait for someone: no agent, an agent that did not get to a result or that asks something, or a verdict that
+# is not a false positive or expected activity.
+function Test-IncidentAttention {
+    param([object]$Row)
+    if (-not (Test-IncidentOpen $Row)) { return $false }
+    if ($Row.AgentWork -in 'Working', 'Finished') { return $false }
+    -not ($Row.AgentWork -eq 'Report ready' -and $Row.Verdict -in 'False positive', 'Expected activity')
+}
+
+function ConvertTo-IncidentRow {
+    param([object]$Incident, [hashtable]$Reports = @{})
+    $w = Get-IncidentWork -Incident $Incident -Reports $Reports
+    $ready = $w.Work -eq 'Report ready'
+    $steps = @($w.Report.Actions | Where-Object { $_ })
+    [pscustomobject][ordered]@{
+        Severity         = Get-ColumnHeader $Incident.Severity
+        IncidentId       = $Incident.Id
+        Title            = $Incident.Title
+        AgentWork        = $w.Work
+        Verdict          = if ($ready) { $(if ($w.Report.Verdict) { $w.Report.Verdict } else { 'Not stated' }) } else { '' }
+        Confidence       = if ($ready) { $w.Report.Confidence } else { '' }
+        Actions          = if ($ready -or $steps) { $steps.Count } else { '' }
+        IncidentStatus   = Get-ColumnHeader $Incident.Status
+        Created          = $Incident.Created
+        Alerts           = if ($Incident.Alerts) { $Incident.Alerts } else { '' }
+        Playbook         = "$($w.Session.Playbook)"
+        AssignedTo       = $Incident.AssignedTo
+        Reason           = $w.Reason
+        SuggestedActions = (@(for ($n = 0; $n -lt $steps.Count; $n++) { "$($n + 1). $($steps[$n].Step)" }) -join ' ')
+        SessionId        = "$($w.Session.SessionId)"
+    }
+}
+
+# The incidents in the order to work through them: highest severity first, then newest.
+function Get-IncidentRows {
+    param([object[]]$Incidents, [hashtable]$Reports = @{})
+    $rank = @{ High = 0; Medium = 1; Low = 2 }
+    @($Incidents | Where-Object { $_ } | ForEach-Object { ConvertTo-IncidentRow -Incident $_ -Reports $Reports } |
+            Sort-Object @{ Expression = { if ($rank.ContainsKey($_.Severity)) { $rank[$_.Severity] } else { 3 } } }, @{ Expression = 'Created'; Descending = $true })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Session reports. A report is Markdown written by the agents, with no fixed layout: the reader looks for a labelled verdict and
+# for a section of steps under the names Perception uses, and says so when there is none. It never guesses a verdict.
+# ---------------------------------------------------------------------------------------------
+$script:ActionHeadings = '^(next steps|(prioriti[sz]ed )?recommend(ed|ation)s?\b.*|(suggested|response|remediation|containment)( and \w+)? (actions|steps)\b.*|remediation|remediation and response)$'
+$script:VerdictWords = '^\W*(?:likely |probable |confirmed )?(?<v>benign|informational|expected activity|true[ -]?positive|false[ -]?positive|undetermined|inconclusive|unknown|not set|unclassified)\b'
+$script:NoResultWords = '(could|can)(not| not) be (investigated|triaged|classified|completed|retrieved|established|determined|found|accessed|assessed)|could not (access|complete|retrieve|classify|investigate|triage|find)|unable to (access|complete|retrieve|classify|investigate|triage|find)|no [\w ]{0,30}(verdict|classification) (was|could)|remains? un(verified|determined|classified)|(triage|investigation) (failed|did not complete)'
+
+# Markdown emphasis, links and escapes removed: the text a person reads.
+function ConvertFrom-ReportText {
+    param([string]$Text)
+    $t = $Text -replace '!?\[([^\]]*)\]\([^)]*\)', '$1' -replace '</?(br|strong|b|em|i|u|sub|sup|summary|details)\b[^>]*>', ' ' -replace '\*\*|__|`', '' -replace '(?<![\w*\\])\*(?=\S)|(?<=[^\s\\])\*(?![\w*])', '' -replace '\\([\\_*\[\]()#.+-])', '$1'
+    ([Net.WebUtility]::HtmlDecode($t) -replace '\s+', ' ').Trim()
+}
+
+# A report as sections: each heading with its level and the lines under it. A line that is only bold text heads a section too,
+# below any real heading. The title of a collapsible block, such as an appendix, starts a section of its own, and its end closes
+# the one before. Code blocks are left out, because their comments look like headings.
+function Get-ReportSections {
+    param([string]$Text)
+    $section = [pscustomobject]@{ Level = 0; Title = ''; Lines = [Collections.Generic.List[string]]::new() }
+    $code = $false
+    foreach ($line in ("$Text" -split '\r?\n')) {
+        if ($line -match '^\s*(>\s*)*(```|~~~)') { $code = -not $code; continue }
+        if ($code) { continue }
+        $level = 0; $title = ''
+        if ($line -match '^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$') { $level = $Matches[1].Length; $title = $Matches[2] }
+        elseif ($line -match '^\s*\*\*([^*]{2,80})\*\*:?\s*$') { $level = 7; $title = $Matches[1] }
+        elseif ($line -match '^\s*(?:<details[^>]*>\s*)?<summary[^>]*>(.*?)</summary>') { $level = 1; $title = $Matches[1] }
+        elseif ($line -match '^\s*</details>') { $level = 1 }
+        elseif ($line -match '^\s*<details[^>]*>\s*$') { continue }
+        if (-not $level) { $section.Lines.Add($line); continue }
+        $section
+        $section = [pscustomobject]@{ Level = $level; Title = ((ConvertFrom-ReportText $title) -replace '^(\d+[.)]|\d+(\.\d+)*)\s+', '' -replace ':$', '').Trim(); Lines = [Collections.Generic.List[string]]::new() }
+    }
+    $section
+}
+
+function New-ReportAction {
+    param([string]$Group, [string]$Step, [string]$Detail)
+    $cut = { param($t, $n) if ($t.Length -gt $n) { $t.Substring(0, $n - 3).TrimEnd() + '...' } else { $t } }
+    [pscustomobject]@{ Group = $Group; Step = (& $cut (ConvertFrom-ReportText $Step).TrimEnd(':') 400); Detail = (& $cut (ConvertFrom-ReportText $Detail) 1200) }
+}
+
+# The steps in one section: its list items, else the rows of its first table. Text under an item belongs to it.
+function Get-SectionActions {
+    param([string[]]$Lines, [string]$Group)
+    $items = [Collections.Generic.List[object]]::new(); $base = -1; $columns = $null; $rows = [Collections.Generic.List[object]]::new()
+    foreach ($line in $Lines) {
+        # A line outside the table ends it, so a second table is not read as more steps.
+        if ($rows.Count -and $line -notmatch '^\s*\|') { break }
+        if ($line -match '^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(\S.*)$') {
+            $indent = $Matches[1].Replace("`t", '    ').Length; $text = $Matches[2]
+            if ($base -lt 0) { $base = $indent }
+            if ($indent -gt $base -and $items.Count) { $items[-1].Detail += " $text"; continue }
+            if ($text -match '^\*\*(.+?)\*\*[:.]?\s*[-:]?\s*(.*)$') { $items.Add([pscustomobject]@{ Step = $Matches[1].TrimEnd('.', ':'); Detail = $Matches[2] }) }
+            else { $items.Add([pscustomobject]@{ Step = $text; Detail = '' }) }
+        }
+        elseif ($line -match '^\s*\|(.+)\|\s*$') {
+            $cells = @($Matches[1] -split '(?<!\\)\|' | ForEach-Object { $_.Trim() })
+            if (-not $columns) { $columns = $cells } elseif (-not ($cells -join '' -replace '[-: ]', '')) { continue } else { $rows.Add($cells) }
+        }
+        elseif ($line -match '^\s+\S' -and $items.Count) { $items[-1].Detail += " $($line.Trim())" }
+    }
+    if ($items.Count) { foreach ($i in $items) { New-ReportAction -Group $Group -Step $i.Step -Detail $i.Detail }; return }
+    if (-not $rows.Count) { return }
+    $names = @($columns | ForEach-Object { ConvertFrom-ReportText $_ })
+    $at = [Array]::FindIndex([string[]]$names, [Predicate[string]] { param($n) $n -match '(?i)\b(action|step|recommendation)s?\b' })
+    if ($at -lt 0) { $at = [Array]::FindIndex([string[]]$names, [Predicate[string]] { param($n) $n -notmatch '(?i)^(#|no\.?|priority|order|)$' }) }
+    if ($at -lt 0) { return }
+    foreach ($r in $rows) {
+        if ($at -ge $r.Count -or -not $r[$at]) { continue }
+        $rest = for ($c = 0; $c -lt [Math]::Min($r.Count, $names.Count); $c++) { if ($c -ne $at -and $r[$c] -and $names[$c] -notin '', '#') { "$($names[$c]): $($r[$c].TrimEnd('.'))." } }
+        New-ReportAction -Group $Group -Step $r[$at] -Detail ($rest -join ' ')
+    }
+}
+
+function Get-ReportActions {
+    param([object[]]$Sections)
+    for ($n = 0; $n -lt $Sections.Count; $n++) {
+        if ($Sections[$n].Title -notmatch $script:ActionHeadings) { continue }
+        $found = @(Get-SectionActions -Lines $Sections[$n].Lines -Group '')
+        for ($m = $n + 1; $m -lt $Sections.Count -and $Sections[$m].Level -gt $Sections[$n].Level; $m++) {
+            $inner = @(Get-SectionActions -Lines $Sections[$m].Lines -Group $Sections[$m].Title)
+            # A heading with only text under it is itself the step.
+            if (-not $inner) { $text = (@($Sections[$m].Lines) -join ' ').Trim(); if ($text) { $inner = @(New-ReportAction -Group '' -Step $Sections[$m].Title -Detail $text) } }
+            $found += $inner
+        }
+        if (-not $found) { $text = (@($Sections[$n].Lines) -join ' ').Trim(); if ($text) { $found = @(New-ReportAction -Group '' -Step $text -Detail '') } }
+        if ($found) { return $found }
+    }
+}
+
+function ConvertTo-VerdictName {
+    param([string]$Text)
+    if ($Text -notmatch $script:VerdictWords) { return '' }
+    switch -Regex ($Matches['v']) { '^true' { 'True positive' } '^false' { 'False positive' } '^(benign|info|expected)' { 'Expected activity' } default { 'Undetermined' } }
+}
+
+# The verdict a report states: on a labelled line or table row, as the first line of its verdict section, or in its title.
+function Get-ReportVerdict {
+    param([object[]]$Sections)
+    $lines = @($Sections | ForEach-Object { $_.Title; $_.Lines } | ForEach-Object { (ConvertFrom-ReportText ($_ -replace '^\s*[-*+]\s+', '')) -replace '^\|\s*' -replace '\s*\|$' } | Where-Object { $_ })
+    $labelled = { param($label) foreach ($l in $lines) { if ($l -match "^(?:(?:final|overall|incident|alert|triage|investigation) )*(?:$label)\s*[:|]\s*(.+)$") { $Matches[1] } } }
+    $name = @(& $labelled 'classification|verdict' | ForEach-Object { ConvertTo-VerdictName $_ } | Where-Object { $_ }) | Select-Object -First 1
+    if (-not $name) {
+        foreach ($s in @($Sections | Where-Object Title -Match '^(verdict|classification)\b')) {
+            $first = @($s.Lines | ForEach-Object { ConvertFrom-ReportText $_ } | Where-Object { $_ }) | Select-Object -First 1
+            if ($name = ConvertTo-VerdictName $first) { break }
+        }
+    }
+    if (-not $name) {
+        $title = @($lines | Select-Object -First 1) -join ''
+        if ($title -match '[:\u2013\u2014-]\s*((true|false) positive)\b') { $name = ConvertTo-VerdictName $Matches[1] }
+        elseif ($title -notmatch '(?i)\b(not|no|cannot|could)\b' -and $title -match '\b(?:is|as) an? (?:likely |confirmed )?((?:true|false) positive)\b') { $name = ConvertTo-VerdictName $Matches[1] }
+    }
+    $confidence = @(& $labelled 'confidence(?: level| score)?')[0]
+    if (-not $confidence) { foreach ($l in $lines) { if ($l -match '\b(high|medium|low) confidence\b') { $confidence = $Matches[1]; break } } }
+    [pscustomobject]@{
+        Verdict       = "$name"
+        Confidence    = if ("$confidence" -match '^\W*(high|medium|low|\d{1,3} ?%)') { $Matches[1].Substring(0, 1).ToUpperInvariant() + $Matches[1].Substring(1).ToLowerInvariant() } else { '' }
+        Determination = "$(@(& $labelled 'determination')[0])"
+    }
+}
+
+# The report's own summary: the first paragraph of its summary section, else its first paragraph.
+function Get-ReportHeadline {
+    param([object[]]$Sections)
+    $ordered = @($Sections | Where-Object Title -Match '^((executive|investigation|incident|threat) )?summary$|^verdict and summary$') + @($Sections)
+    foreach ($s in $ordered) {
+        $text = ''
+        foreach ($l in $s.Lines) {
+            $plain = $l.Trim()
+            if (-not $plain) { if ($text) { break } else { continue } }
+            if ($plain -match '^([-*+]\s|\d+[.)]\s|\||>|---)' -or $plain -match '^\*\*[^*]+:\*\*|^\*\*[^*]+\*\*:') { if ($text) { break } else { continue } }
+            $text += " $plain"
+        }
+        $text = ConvertFrom-ReportText $text
+        if ($text) { return $(if ($text.Length -gt 900) { $text.Substring(0, 897).TrimEnd() + '...' } else { $text }) }
+    }
+    ''
+}
+
+# What a session's text outputs say. The verdict and the actions come from the report that states a verdict, else from the summary.
+function ConvertTo-SessionReport {
+    param([string]$SessionId, [object[]]$Outputs, [int]$Total)
+    $docs = @(foreach ($o in @($Outputs | Where-Object { $_ -and "$($_.Text)".Trim() })) {
+            $sections = @(Get-ReportSections $o.Text)
+            [pscustomobject]@{ Kind = "$($o.Kind)"; Sections = $sections; Stated = Get-ReportVerdict $sections; Actions = @(Get-ReportActions $sections | Where-Object { $_ }) }
+        })
+    $summary = @($docs | Where-Object Kind -EQ 'summary') + @($docs | Where-Object Kind -NE 'summary')
+    $stated = @($docs | Where-Object { $_.Stated.Verdict -and $_.Kind -ne 'summary' }) + @($docs | Where-Object { $_.Stated.Verdict }) | Select-Object -First 1
+    $steps = @(@($stated) + $summary | Where-Object { $_ -and $_.Actions.Count }) | Select-Object -First 1
+    $headline = "$(@($summary | ForEach-Object { Get-ReportHeadline $_.Sections } | Where-Object { $_ })[0])"
+    $problem = if (-not $docs) { if ($Total) { 'The session ended without a report that can be read here. Its outputs and transcript may say more.' } else { 'The session ended without a report. The agent''s findings may be in its transcript.' } }
+    elseif (-not $stated -and ($headline -split '(?<=[.;])\s')[0] -match $script:NoResultWords) { $headline } else { '' }
+    [pscustomobject]@{
+        SessionId = $SessionId; Verdict = "$($stated.Stated.Verdict)"; Confidence = "$($stated.Stated.Confidence)"; Determination = "$($stated.Stated.Determination)"
+        Headline = $headline; Problem = $problem; Actions = @($steps.Actions | Where-Object { $_ }); Outputs = $docs.Count; Error = ''
+    }
+}
+
+# The reports of finished sessions, read into memory only: nothing is saved to disk.
+function Get-SessionReports {
+    param([string[]]$SessionIds)
+    foreach ($id in @($SessionIds | Where-Object { "$_" -match $script:GuidPattern })) {
+        try {
+            $base = "$script:GraphBeta/security/agenticSecurity/sessions/$id/outputs"
+            $outputs = @(Get-GraphAll $base)
+            $texts = foreach ($o in $outputs) {
+                $c = Read-SessionOutput -Uri "$base/$($o.id)/content"
+                if ($c.Bytes.Length -le 2MB -and (Get-OutputExtension -Bytes $c.Bytes -Type $c.ContentType) -in '.md', '.txt') { [pscustomobject]@{ Kind = "$($o.kind)"; Text = [Text.Encoding]::UTF8.GetString($c.Bytes).TrimStart([char]0xFEFF) } }
+            }
+            ConvertTo-SessionReport -SessionId $id -Outputs @($texts) -Total $outputs.Count
+        } catch { [pscustomobject]@{ SessionId = $id; Verdict = ''; Confidence = ''; Determination = ''; Headline = ''; Problem = ''; Actions = @(); Outputs = 0; Error = "$($_.Exception.Message)".Split([Environment]::NewLine)[0] } }
     }
 }
 
@@ -2996,8 +3422,13 @@ function Get-HomeCards {
     }
     & $card 'sessions' 'Sessions' 'Sessions' ([char]0xE8FD) {
         param($rows)
-        $byPerson = @($rows | Where-Object { (ConvertTo-ListText $_.StartedBy) -ne '' }).Count
-        (Format-Count $rows.Count), ('{0} started by a person, {1} by an agent or automation' -f $byPerson, ($rows.Count - $byPerson)), 'accent'
+        $live = @($Data['live'] | Where-Object { $_ })
+        $new = @($live | Where-Object { @($rows.SessionId) -notcontains $_.SessionId })
+        $running = @($live | Where-Object { Test-SessionRunning $_.Status }).Count
+        $recorded = @($rows | Where-Object { (ConvertTo-ListText $_.StartedBy) -ne '' }).Count
+        $byPerson = $recorded + @($new | Where-Object StartedHow -EQ 'Manual').Count
+        $other = $rows.Count - $recorded + @($new | Where-Object StartedHow -NotIn 'Manual', 'Not recorded').Count
+        (Format-Count ($rows.Count + $new.Count)), "$(if ($running) { "$running running now. " })$byPerson started by a person, $other by an agent or automation", 'accent'
     }
     & $card 'sessions' 'People who ran agents' 'Sessions' ([char]0xE716) {
         param($rows)
@@ -3039,6 +3470,14 @@ function Get-HomeCards {
         }
     }
     else { [pscustomobject]@{ Key = 'playbooks'; Title = 'Playbooks'; Value = '-'; Note = 'Select to load them from the Perception MCP server (browser sign-in)'; Target = 'Playbooks'; Icon = [string][char]0xE768; Tone = 'neutral' } }
+    & $card 'incidents' 'Incidents with no agent' 'Incidents' ([char]0xE7BA) {
+        param($rows)
+        $open = @($rows | Where-Object { $_ -and (Test-IncidentOpen $_) })
+        if (@($open | Where-Object AgentWork -EQ 'Not known').Count) { return '-', ('{0} open; the sessions could not be read' -f (Format-Count $open.Count)), 'off' }
+        $none = @($open | Where-Object AgentWork -EQ 'No agent yet')
+        $high = @($none | Where-Object Severity -EQ 'High').Count
+        (Format-Count $none.Count), ('{0} open incidents; high severity with no agent: {1}' -f (Format-Count $open.Count), (Format-Count $high)), $(if ($high) { 'bad' } elseif ($none.Count) { 'warn' } else { 'ok' })
+    }
     & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' ([char]0xE81C) {
         param($rows)
         (Format-Count $rows.Count), 'Entra, Conditional Access and PIM changes by Perception agents; Intune changes only when the workspace has the Intune audit log', $(if ($rows.Count) { 'warn' } else { 'ok' })
@@ -3055,6 +3494,9 @@ function Get-PermissionRows {
         'User.Read.All'           = 'Agent users and their sponsors'
         'AuditLog.Read.All'       = 'Entra sign-ins and directory audits for each agent'
         'AuditLogsQuery.Read.All' = 'Purview audit search (also needs an audit role)'
+        $script:DefenderRolesScope = 'Check access on the Agents page: the Defender roles each agent holds'
+        $script:IncidentScope     = 'Incidents page: the incident list'
+        $script:AlertScope        = 'Incidents page: the alerts of each incident, to match sessions started from an alert'
     }
     if ($AllowRun) { $uses[$script:RunScope] = 'Run mode: start sessions from playbooks'; $uses[$script:ThreatIntelScope] = 'Run mode: list threat intelligence articles to choose from' }
     foreach ($k in $uses.Keys) {
@@ -3096,6 +3538,207 @@ function Get-CoverageProbeRows {
         [pscustomobject][ordered]@{ Area = 'API'; Check = 'Entra sign-in and audit logs'; Status = 'Not consented'; Detail = 'AuditLog.Read.All is not consented' }
     } else {
         & $probe 'API' 'Entra sign-in and audit logs' { $null = Invoke-Graph -Uri "$script:GraphBeta/auditLogs/signIns?`$top=1"; 'Answers' }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Agent access: what each agent can reach, against what Microsoft Learn says it needs. Reads only; roles and groups are changed in
+# the Defender portal and in Entra.
+# ---------------------------------------------------------------------------------------------
+# The Defender permissions by their name in the portal, with the action each one is in a role definition.
+$script:DefenderActions = @{
+    'Security data basics (read)'                                            = 'microsoft.xdr/secops/securitydata/basics/read'
+    'Security Copilot (read)'                                                = 'microsoft.xdr/secops/securitydata/copilot/read'
+    'Alerts (manage)'                                                        = 'microsoft.xdr/secops/securitydata/alerts/manage'
+    'Email & collaboration metadata (read)'                                  = 'microsoft.xdr/secops/rawdata/huntingschema/read'
+    'Email & collaboration content: emails associated with alerts (read)'    = 'microsoft.xdr/secops/rawdata/emailwithalertcontent/read'
+    'Vulnerability management (read)'                                        = 'microsoft.xdr/securityposture/posturemanagement/vulnerabilitymanagement/read'
+    'Secure Score (read)'                                                    = 'microsoft.xdr/securityposture/posturemanagement/securescore/read'
+}
+# What each agent's page on Microsoft Learn asks for. An agent that is not here has no published list, so nothing is called missing.
+$script:AgentNeeds = @{
+    'Triage Agent'               = @{
+        Permissions = @('Security Copilot (read)', 'Security data basics (read)', 'Alerts (manage)')
+        Email       = @('Email & collaboration metadata (read)', 'Email & collaboration content: emails associated with alerts (read)')
+    }
+    'Threat Intelligence Agent'  = @{ Permissions = @('Security data basics (read)') }
+    'Detection Authoring Agent'  = @{ Permissions = @('Security data basics (read)', 'Email & collaboration metadata (read)') }
+    'Attack Investigation Agent' = @{ Permissions = @('Security data basics (read)') }
+    'Risk Reduction Agent'       = @{
+        Permissions    = @('Security data basics (read)', 'Vulnerability management (read)', 'Secure Score (read)')
+        SecurityReader = $true
+        Note           = 'It also needs Execute query, soft and hard actions, which this check does not cover.'
+    }
+}
+# Agents that work through Azure roles, Graph permissions or a verified domain, given by their own setup.
+$script:AgentsWithOwnSetup = @('Recon Agent', 'Web App Pen Test Agent', 'Web App Risk Reduction Agent')
+# Entra roles that give Defender permissions without a Defender role, by role template id.
+$script:EntraDefenderRoles = @{
+    '62e90394-69f5-4237-9190-012177145e10' = 'Global Administrator'
+    '194ae4cb-b126-40b2-bd5b-6091b380977d' = 'Security Administrator'
+    '5f2222b1-57c3-48ba-8ad5-d4759f1fde6f' = 'Security Operator'
+    '5d6b6bb7-de71-4623-b4af-96380a352509' = 'Security Reader'
+    'f2ef992c-3afb-46b9-b7cf-a126ee74c451' = 'Global Reader'
+}
+$script:AccessProblems = @('Blocked', 'Not found', 'No role', 'Missing permissions', 'Check by hand')
+
+# Whether a role's actions include one action. A role can name a whole group (microsoft.xdr/secops/*/read, or
+# microsoft.xdr/secops/rawdata/read for everything under rawdata), and manage includes read.
+function Test-DefenderAction {
+    param([string[]]$Granted, [string]$Needed)
+    $need = $Needed.ToLowerInvariant() -split '/'
+    foreach ($g in $Granted) {
+        $have = "$g".ToLowerInvariant() -split '/'
+        if ($have.Count -lt 2 -or $have.Count -gt $need.Count) { continue }
+        if ($have[-1] -ne $need[-1] -and -not ($have[-1] -eq 'manage' -and $need[-1] -eq 'read')) { continue }
+        $same = $true
+        for ($i = 0; $i -lt $have.Count - 1; $i++) { if ($have[$i] -notin '*', $need[$i]) { $same = $false; break } }
+        if ($same) { return $true }
+    }
+    $false
+}
+
+# The Defender roles given to any of these ids (an agent identity, its agent user, or their groups), with their actions and scopes.
+function Get-DefenderRoleGrant {
+    param([object[]]$Definitions, [object[]]$Assignments, [string[]]$PrincipalIds)
+    $roles = @(); $actions = @(); $scopes = @()
+    foreach ($a in $Assignments) {
+        if (-not (@($a.principalIds) | Where-Object { $_ -and $PrincipalIds -contains $_ })) { continue }
+        $role = $Definitions | Where-Object { $_.id -eq $a.roleDefinitionId -or ($_.templateId -and $_.templateId -eq $a.roleDefinitionId) } | Select-Object -First 1
+        $roles += if ($role) { "$($role.displayName)" } else { "$($a.roleDefinitionId)" }
+        if ($role) { $actions += @($role.rolePermissions | ForEach-Object { $_.allowedResourceActions }) }
+        $scopes += @($a.appScopeIds)
+    }
+    [pscustomobject]@{
+        Roles   = @($roles | Where-Object { $_ } | Sort-Object -Unique)
+        Actions = @($actions | Where-Object { $_ } | Sort-Object -Unique)
+        Scopes  = @($scopes | Where-Object { $_ } | Sort-Object -Unique)
+    }
+}
+
+# An agent identity (Kind servicePrincipals) or agent user (Kind users) in Entra: whether it is enabled, and its groups and roles.
+function Get-AgentPrincipal {
+    param([ValidateSet('servicePrincipals', 'users')][string]$Kind, [string]$Id)
+    $out = [pscustomobject]@{ Id = ''; State = 'None'; Groups = @(); EntraRoles = @(); MembershipRead = $false; RolesHidden = $false; Error = '' }
+    if (-not $Id) { return $out }
+    $out.Id = $Id
+    $found = $null
+    foreach ($path in $(if ($Kind -eq 'users') { @("users/$Id") } else { @("servicePrincipals(appId='$Id')", "servicePrincipals/$Id") })) {
+        try { $found = Invoke-Graph -Uri "$script:GraphBeta/$($path)?`$select=id,displayName,accountEnabled"; break }
+        catch { $out.Error = "$($_.Exception.Message)".Split("`n")[0] }
+    }
+    if (-not $found) { $out.State = if ($out.Error -match 'ResourceNotFound|\(Not ?Found\)') { 'Not found' } else { 'Not read' }; return $out }
+    $out.Error = ''
+    $out.Id = "$($found.id)"
+    $out.State = if ($found.accountEnabled -eq $false) { 'Disabled' } else { 'Enabled' }
+    try {
+        $member = @(Get-GraphAll "$script:GraphBeta/$Kind/$($out.Id)/transitiveMemberOf")
+        $out.MembershipRead = $true
+        $out.Groups = @($member | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.group' -and $_.securityEnabled -ne $false })
+        $entra = @($member | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.directoryRole' })
+        # Without the right to read directory roles, Graph returns them with nothing but an id.
+        $out.RolesHidden = [bool]($entra | Where-Object { -not $_.roleTemplateId })
+        $out.EntraRoles = @($entra | ForEach-Object { $script:EntraDefenderRoles["$($_.roleTemplateId)"] } | Where-Object { $_ } | Sort-Object -Unique)
+    } catch { $out.Error = "$($_.Exception.Message)".Split("`n")[0] }
+    $out
+}
+
+# Where a Defender role applies: every data source, or the ones it names.
+function Format-DefenderScope {
+    param([string[]]$Scopes)
+    if ($Scopes -contains '/') { return 'All' }
+    $names = @{ mde = 'Defender for Endpoint'; mdo = 'Defender for Office 365'; mdi = 'Defender for Identity' }
+    @($Scopes | Where-Object { $_ } | ForEach-Object { if ($names.ContainsKey($_)) { $names[$_] } else { $_ } } | Sort-Object -Unique) -join ', '
+}
+
+# One agent's access, from its identity, its agent user and the Defender roles.
+function Get-AgentAccessRow {
+    param([object]$Agent, [object]$Identity, [object]$User, [object[]]$Definitions, [object[]]$Assignments, [string]$RoleError)
+    $name = "$($Agent.AgentName)"
+    $parts = @(@($Identity, $User) | Where-Object { $_.Id })
+    $groups = @($parts | ForEach-Object { $_.Groups } | Where-Object { $_ })
+    $entra = @($parts | ForEach-Object { $_.EntraRoles } | Where-Object { $_ } | Sort-Object -Unique)
+    $grant = Get-DefenderRoleGrant -Definitions $Definitions -Assignments $Assignments -PrincipalIds @(@($parts.Id) + @($groups | ForEach-Object { $_.id }) | Where-Object { $_ })
+    $needs = $script:AgentNeeds[$name]
+    $ownSetup = $script:AgentsWithOwnSetup -contains $name
+    $notes = @(); $missing = @()
+    # A role can be given to the agent user or through a group, so no role is reported missing while either is unknown.
+    $unread = @(
+        if (-not $User.Id) { 'its agent user is not known yet' }
+        if ($parts | Where-Object { -not $_.MembershipRead }) { 'its groups could not be read' }
+    )
+
+    if ($RoleError) { $access = 'Not checked'; $notes += $RoleError }
+    elseif (-not $grant.Roles) {
+        if ($entra) { $access = 'Check by hand'; $notes += "It holds no Defender role, but $($entra -join ', ') in Entra, which gives some Defender permissions." }
+        elseif ($unread) { $access = 'Not checked'; $notes += "No Defender role was found, but $($unread -join ' and ')." }
+        elseif (-not $needs) { $access = 'Check by hand'; $notes += 'No Defender role is assigned to the agent, and Microsoft publishes no permission list for it. Compare with the permissions on its page in Defender.' }
+        else { $access = 'No role'; $notes += 'No Defender role is assigned to the agent. Set it up again from its page in Defender, or assign it a role.' }
+    }
+    elseif (-not $needs) { $access = 'No published list'; $notes += 'Microsoft publishes no permission list for this agent. Compare its role with the permissions on its page in Defender.' }
+    else {
+        $missing = @($needs.Permissions | Where-Object { -not (Test-DefenderAction -Granted $grant.Actions -Needed $script:DefenderActions[$_]) })
+        $access = if (-not $missing) { 'OK' } elseif ($entra) { 'Check by hand' } elseif ($unread) { 'Not checked' } else { 'Missing permissions' }
+        if ($missing -and $entra) { $notes += "It also holds $($entra -join ', ') in Entra, which gives some Defender permissions." }
+        elseif ($missing -and $unread) { $notes += "The rest of its access is not known: $($unread -join ' and ')." }
+        $email = @($needs.Email | Where-Object { $_ -and -not (Test-DefenderAction -Granted $grant.Actions -Needed $script:DefenderActions[$_]) })
+        if ($email) { $notes += "To triage email alerts it also needs $($email -join ' and ')." }
+        if ($needs.SecurityReader -and -not $Identity.EntraRoles) {
+            if (-not $Identity.MembershipRead -or $Identity.RolesHidden) {
+                if ($access -eq 'OK') { $access = 'Check by hand' }
+                $notes += 'It needs Security Reader in Entra, given by hand to the agent identity; its Entra roles could not be read.'
+            } else {
+                $missing += 'Security Reader in Entra (given by hand to the agent identity)'
+                if ($access -eq 'OK') { $access = 'Missing permissions' }
+            }
+        }
+        if ($needs.Note) { $notes += $needs.Note }
+    }
+    if ($ownSetup) {
+        $access = 'Separate setup'; $missing = @()
+        $notes = @('Its access comes from its own setup, not from a Defender role: see its setup page on Microsoft Learn.')
+    }
+    # An identity that is gone or disabled fails every session, whatever its roles are.
+    foreach ($p in @{ What = 'agent identity'; Is = $Identity }, @{ What = 'agent user'; Is = $User }) {
+        if ($p.Is.State -eq 'Disabled') { $access = 'Blocked'; $notes = @("Its $($p.What) is disabled in Entra, so its sessions fail. The Entra audit log shows what disabled it.") + $notes }
+        elseif ($p.Is.State -eq 'Not found') { if ($access -ne 'Blocked') { $access = 'Not found' }; $notes = @("Its $($p.What) is no longer in Entra: the agent was removed or set up again.") + $notes }
+        elseif ($p.Is.State -eq 'Not read') { if ($access -eq 'OK') { $access = 'Check by hand' }; $notes += "Whether its $($p.What) is enabled could not be read: $($p.Is.Error)" }
+    }
+
+    # Graph names a group only to a sign-in that may read groups; the count is right either way.
+    $named = @($groups | ForEach-Object { "$($_.displayName)" } | Where-Object { $_ } | Sort-Object -Unique)
+    $total = @($groups | ForEach-Object { $_.id } | Sort-Object -Unique).Count
+    $devices = if ($ownSetup) { '' }
+    elseif ($named) { "Through $($named -join ', '), where a device group allows it" }
+    elseif ($total) { "Through $total security group$(if ($total -ne 1) { 's' }), where a device group allows it" }
+    elseif ($unread) { 'Not checked' }
+    else { 'None: in no security group, so it sees only devices outside device groups' }
+    [pscustomobject][ordered]@{
+        Agent         = $name
+        EntraAgentId  = "$($Agent.EntraAgentID)"
+        AgentUser     = "$($Agent.AgentUserUpn)"
+        Access        = $access
+        Missing       = $missing -join ', '
+        DefenderRoles = $grant.Roles -join ', '
+        DataSources   = Format-DefenderScope $grant.Scopes
+        DeviceGroups  = $devices
+        Note          = $notes -join ' '
+    }
+}
+
+# Check access on the Agents page. Runs as background work.
+function Get-AgentAccessRows {
+    param([object[]]$Agents)
+    $definitions = @(); $assignments = @(); $roleError = ''
+    try {
+        $definitions = @(Get-GraphAll "$script:GraphBeta/roleManagement/defender/roleDefinitions")
+        $assignments = @(Get-GraphAll "$script:GraphBeta/roleManagement/defender/roleAssignments")
+    } catch {
+        $reason = Get-ScopeSkipReason $script:DefenderRolesScope
+        $roleError = "The Defender roles could not be read: $(if ($reason) { $reason } else { "$($_.Exception.Message)".Split("`n")[0] })"
+    }
+    foreach ($a in $Agents) {
+        Get-AgentAccessRow -Agent $a -Identity (Get-AgentPrincipal -Kind servicePrincipals -Id "$($a.EntraAgentID)") -User (Get-AgentPrincipal -Kind users -Id "$($a.AgentUserId)") -Definitions $definitions -Assignments $assignments -RoleError $roleError
     }
 }
 
@@ -3167,7 +3810,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Activity'; Label = 'Microsoft Graph requests'; Query = 'perception-agent-graph-requests'; AgentParameter = $true; MaxDays = 30; Note = 'Which Graph APIs, incidents, alerts and users each agent read, the permissions in its token, and failed requests.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Sign-ins'; Query = 'perception-agent-signins'; AgentParameter = $false; MaxDays = 30; Note = 'What each agent user and agent identity signed in to, failures and source addresses.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Perception API calls'; Query = 'perception-api-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Who listed, created or cancelled sessions, read them or downloaded outputs through the Perception API in Microsoft Graph.' }
-        [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session. Double-click a row, or select Details..., for each sign-in and session.'; PlainLists = $true }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Reads and changes per agent'; Query = 'perception-agent-reads-and-changes'; AgentParameter = $true; MaxDays = 30; Note = 'Whether each agent only read or also changed something, as far as the records show: Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user. Work done only through an agent''s own tools, such as the Web App Pen Test Agent''s requests to the application it tests, is not recorded; actions submitted or decided through the unified actions tools are counted in ActionDecisions.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Action decisions and approvals'; Query = 'perception-agent-action-decisions'; AgentParameter = $true; MaxDays = 30; Note = 'Each action an agent reviewed, submitted or decided through the unified actions tools, and each Web App Pen Test plan the agent recorded as approved. For actions, DecidedBy is the person who signed in to the UnifiedActions application seconds before the decision, from the Entra sign-in logs; WentToAzure says whether the decision continued to Azure Resource Manager, which an approval that changes Azure does, and AzureChanges lists the changes UnifiedActions then wrote as that person. For pen test plans, which leave no sign-in, DecidedBy is the last person who invoked the session before the plan was recorded. Whether a decision was an approval or a rejection, and who gave it, are confirmed in the session transcript: open the session, load the transcript and choose Approvals.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; Command = 'Invoke-PolicyChangeQuery'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users, from the AuditLogs and IntuneAuditLogs tables. When the workspace has neither table, Entra changes are read from the Entra audit log in Microsoft Graph and Intune changes are not included.' }
@@ -3217,6 +3860,19 @@ function ConvertTo-AgentListRow {
     }
 }
 
+# The agents with the result of Check access beside each name. Before a check the list has no such columns.
+function Add-AgentAccess {
+    param([object[]]$Rows, [object[]]$Access)
+    foreach ($r in $Rows) {
+        if ($null -eq $r) { continue }
+        $a = $Access | Where-Object { $_ -and $_.Agent -eq $r.Agent -and $_.EntraAgentId -eq "$($r.EntraAgentId)" -and $_.AgentUser -eq "$($r.AgentUser)" } | Select-Object -First 1
+        $o = [ordered]@{ Agent = $r.Agent }
+        if ($Access) { $o['Access'] = if ($a) { $a.Access } else { 'Not checked' }; $o['Missing'] = if ($a) { $a.Missing } else { '' } }
+        foreach ($p in $r.PSObject.Properties) { if ($p.Name -notin 'Agent', 'Access', 'Missing') { $o[$p.Name] = $p.Value } }
+        [pscustomobject]$o
+    }
+}
+
 # ---------------------------------------------------------------------------------------------
 # Console: background work. A query can take a minute; the window keeps working while it runs. Each piece of work runs on its own
 # thread with this script's functions and the signed-in user's token, and a timer on the window hands its result back.
@@ -3249,6 +3905,8 @@ function Get-TokenExpiry {
     } catch { Write-Verbose 'The token does not say when it expires.' }
 }
 
+$script:MaxWork = 10
+
 function Start-ConsoleWork {
     param([string]$Label, [string]$Command, [hashtable]$Arguments = @{}, [scriptblock]$OnDone, [object]$Context)
     $mcp = if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpToken.AccessToken } else { '' }
@@ -3259,7 +3917,9 @@ function Start-ConsoleWork {
     $noToken = ''
     try { $null = Get-GraphAccessToken } catch { $noToken = "$($_.Exception.Message)" }
     $box = $script:TokenCache
-    $job = Start-ThreadJob -ScriptBlock {
+    # More than the five at a time PowerShell runs by default: a refresh fills those with hunting queries, which can take minutes,
+    # and anything opened meanwhile would wait for them.
+    $job = Start-ThreadJob -ThrottleLimit $script:MaxWork -ScriptBlock {
         if ($using:noToken) { throw $using:noToken }
         . $using:path
         $script:TokenBox = $using:box
@@ -3842,6 +4502,7 @@ STYLES
           <TextBlock Text="OVERVIEW" Style="{StaticResource NavGroup}"/>
           <RadioButton x:Name="NavHome" Content="Home" Tag="&#xE80F;" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
           <TextBlock Text="INVESTIGATE" Style="{StaticResource NavGroup}"/>
+          <RadioButton x:Name="NavIncidents" Content="Incidents" Tag="&#xE7BA;" GroupName="nav" Style="{StaticResource Nav}"/>
           <RadioButton x:Name="NavSessions" Content="Sessions" Tag="&#xE8FD;" GroupName="nav" Style="{StaticResource Nav}"/>
           <RadioButton x:Name="NavAgents" Content="Agents" Tag="&#xE99A;" GroupName="nav" Style="{StaticResource Nav}"/>
           <RadioButton x:Name="NavActivity" Content="Activity" Tag="&#xE9D2;" GroupName="nav" Style="{StaticResource Nav}"/>
@@ -3909,9 +4570,43 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Text="Work per agent" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" Margin="0,4,0,8"/>
         <DataGrid x:Name="AgentWork"/>
       </DockPanel>
+      <DockPanel x:Name="PageIncidents" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Incidents" Style="{StaticResource PageTitle}"/>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Defender incidents created in the period, what Perception agents did on each, and the verdict and actions their reports suggest. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Incidents from Microsoft Graph, matched to the Perception sessions whose input was the incident or one of its alerts. A session that failed, or that ended without a result, does not count as looked after. The verdict and the actions are read from the session's report, written by the agents: check them before you act. The console changes nothing in Defender."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <TextBlock x:Name="IncidentChecked" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <Button x:Name="IncidentCheck" Content="Check now" Style="{StaticResource Btn}"/>
+            <Button x:Name="IncidentExport" Content="&#xE896;" Style="{StaticResource IconBtn}" Margin="0" ToolTip="Export the incidents shown to a CSV file"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBox x:Name="IncidentSearch" Width="300" Margin="0,0,10,0" Style="{StaticResource Search}" Tag="Search incidents" ToolTip="Search every column, suggested actions included"/>
+            <ComboBox x:Name="IncidentFilter" Width="200" SelectedIndex="0">
+              <ComboBoxItem Content="Needs attention" ToolTip="Open incidents with no agent, with an agent that got no result or waits for a person, or with a verdict other than false positive or expected activity"/><ComboBoxItem Content="No agent yet"/><ComboBoxItem Content="All open incidents"/><ComboBoxItem Content="All incidents"/>
+            </ComboBox>
+          </StackPanel>
+        </DockPanel>
+        <TextBlock x:Name="IncidentCount" DockPanel.Dock="Top" Foreground="{DynamicResource Muted}" Margin="0,0,0,8" TextWrapping="Wrap"/>
+        <Border DockPanel.Dock="Right" Width="430" Margin="14,0,0,0" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8">
+          <DockPanel>
+            <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="16,12">
+              <StackPanel>
+                <TextBlock x:Name="IncidentTitle" Text="Select an incident" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Ink}" TextWrapping="Wrap" MaxHeight="62" TextTrimming="CharacterEllipsis"/>
+                <WrapPanel Margin="0,10,0,0">
+                  <Button x:Name="IncidentOpen" Content="Open in Defender" Style="{StaticResource Btn}" Margin="0,0,6,0" Padding="10,5" IsEnabled="False"/>
+                  <Button x:Name="IncidentSession" Content="Its session" Style="{StaticResource Btn}" Margin="0,0,6,0" Padding="10,5" IsEnabled="False" ToolTip="Open the session behind this result, with its report under Outputs"/>
+                  <Button x:Name="IncidentRun" Content="Investigate..." Style="{StaticResource BtnAccent}" Margin="0" Padding="10,5" IsEnabled="False" Visibility="Collapsed" ToolTip="Open the Run window with Investigate attack and this incident filled in. Nothing starts until you confirm there."/>
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+            <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="IncidentFacts" Margin="16,4,16,16"/></ScrollViewer>
+          </DockPanel>
+        </Border>
+        <DataGrid x:Name="IncidentGrid"/>
+      </DockPanel>
       <DockPanel x:Name="PageSessions" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Sessions" Style="{StaticResource PageTitle}"/>
-        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Every session in the period. Double-click a session for its timeline, tools and evidence pack. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records. Double-click a session for its timeline, tools and evidence pack."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Every session in the period. Double-click a session for its timeline, tools and evidence pack. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records, and those Perception reports that have no such record yet, such as the ones running now. They show no agents or counts until their records arrive. Double-click a session for its timeline, tools and evidence pack."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="SessionPlaybooks" Content="Load playbooks" Style="{StaticResource Btn}"/>
@@ -3923,7 +4618,7 @@ STYLES
           <StackPanel Orientation="Horizontal">
             <TextBox x:Name="SessionSearch" Width="300" Margin="0,0,10,0" Style="{StaticResource Search}" Tag="Search sessions" ToolTip="Search every column"/>
             <ComboBox x:Name="SessionInitiation" Width="260" SelectedIndex="0">
-              <ComboBoxItem Content="All"/><ComboBoxItem Content="Started by a user"/><ComboBoxItem Content="Automated or started by another agent"/>
+              <ComboBoxItem Content="All"/><ComboBoxItem Content="Running now"/><ComboBoxItem Content="Started by a user"/><ComboBoxItem Content="Automated or started by another agent"/>
             </ComboBox>
           </StackPanel>
         </DockPanel>
@@ -3932,9 +4627,10 @@ STYLES
       </DockPanel>
       <DockPanel x:Name="PageAgents" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Agents" Style="{StaticResource PageTitle}"/>
-        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Each Perception agent with its identity, risk and activity in the last 30 days. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
+        <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">Each Perception agent with its identity, risk and activity in the last 30 days. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Check access shows why an agent's sessions can fail: a disabled identity, no Defender role, permissions its page on Microsoft Learn asks for that its role does not have, or no way to devices in device groups. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="AgentAccessCheck" Content="Check access" Style="{StaticResource Btn}" ToolTip="Read each agent's Defender role, groups and whether its identity is enabled, and compare the role with what Microsoft Learn says the agent needs. Nothing is changed."/>
             <Button x:Name="AgentExport" Content="&#xE896;" Style="{StaticResource IconBtn}" Margin="0" ToolTip="Export the agents shown to a CSV file"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
@@ -4008,6 +4704,7 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Style="{StaticResource PageNote}">What the agents did in the period, one view at a time. <Hyperlink><Hyperlink.ToolTip><TextBlock TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/></Hyperlink.ToolTip>About this page</Hyperlink></TextBlock>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <Button x:Name="ActivityCalls" DockPanel.Dock="Right" Content="Calls..." Style="{StaticResource BtnAccent}" Margin="0" Visibility="Collapsed" ToolTip="Every call behind the selected row, with its session"/>
+          <Button x:Name="ActivityClient" DockPanel.Dock="Right" Content="Details..." Style="{StaticResource BtnAccent}" Margin="0" Visibility="Collapsed" ToolTip="Every sign-in behind the selected row, and the sessions its user started afterwards"/>
           <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="&#xE896;" Style="{StaticResource IconBtn}" ToolTip="Export the rows shown to a CSV file"/>
           <StackPanel Orientation="Horizontal">
             <ComboBox x:Name="ActivityView" Width="260" Margin="0,0,10,0"/>
@@ -4150,6 +4847,47 @@ STYLES
     </StackPanel>
     <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{DynamicResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
     <DataGrid x:Name="CallGrid"/>
+  </DockPanel>
+</Window>
+'@
+
+$script:ClientXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Client" Width="1240" Height="700" MinWidth="860" MinHeight="420" WindowStartupLocation="CenterOwner"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+        <Button x:Name="OpenClientSession" Content="Open session" Style="{StaticResource BtnAccent}" IsEnabled="False" ToolTip="The selected session's timeline, tools and transcript"/>
+        <Button x:Name="ExportClient" Content="Export" Style="{StaticResource Btn}" Margin="0" ToolTip="Export the list shown to a CSV file"/>
+      </StackPanel>
+      <StackPanel>
+        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+        <TextBlock x:Name="SubHeading" Foreground="{DynamicResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </DockPanel>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="{DynamicResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TabControl x:Name="ClientTabs" Background="{DynamicResource Surface}">
+      <TabItem x:Name="SignInTab" Header="Sign-ins">
+        <DockPanel Margin="8">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+            <TextBox x:Name="SignInSearch" Width="280" Style="{StaticResource Search}" Tag="Search sign-ins" ToolTip="Search every column"/>
+            <TextBlock x:Name="SignInCount" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="SignInFields" DockPanel.Dock="Right" Width="400" Margin="12,0,0,0"/>
+          <DataGrid x:Name="SignInGrid"/>
+        </DockPanel>
+      </TabItem>
+      <TabItem x:Name="StartedTab" Header="Sessions started afterwards">
+        <DockPanel Margin="8">
+          <TextBlock x:Name="StartedCount" DockPanel.Dock="Top" Foreground="{DynamicResource Muted}" Margin="0,0,0,8" TextWrapping="Wrap"/>
+          <DataGrid x:Name="StartedGrid"/>
+        </DockPanel>
+      </TabItem>
+    </TabControl>
   </DockPanel>
 </Window>
 '@
@@ -4365,10 +5103,10 @@ namespace PerceptionAudit {
         public static string Tone(object value) {
             string t = (value == null ? "" : value.ToString()).Trim().ToLowerInvariant();
             if (t.Length == 0) return "";
-            if (t.Contains("fail") || t.Contains("error") || t.StartsWith("high") || t.Contains("denied") || t.Contains("blocked")) return "bad";
-            if (t.StartsWith("not ") || t.Contains("unavailable") || t.StartsWith("medium") || t.StartsWith("low") || t.Contains("warn") || t.Contains("partial")) return "warn";
-            if (t.Contains("running") || t.Contains("notstarted") || t.Contains("progress") || t.Contains("pending") || t.Contains("queued")) return "run";
-            if (t.Contains("succeeded") || t.Contains("success") || t.Contains("completed") || t.Contains("available") || t == "active" || t == "enabled") return "ok";
+            if (t.Contains("fail") || t.Contains("error") || t.StartsWith("high") || t.Contains("denied") || t.Contains("blocked") || t.StartsWith("missing") || t == "no role" || t == "did not finish" || t == "true positive") return "bad";
+            if (t.StartsWith("not ") || t.Contains("unavailable") || t.StartsWith("medium") || t.StartsWith("low") || t.Contains("warn") || t.Contains("partial") || t == "check by hand" || t == "no agent yet" || t == "no report" || t == "undetermined" || t.StartsWith("waiting")) return "warn";
+            if (t.Contains("running") || t == "working" || t.Contains("notstarted") || t.Contains("progress") || t.Contains("pending") || t.Contains("queued")) return "run";
+            if (t.Contains("succeeded") || t.Contains("success") || t.Contains("completed") || t.Contains("available") || t == "active" || t == "enabled" || t == "ok" || t == "report ready" || t == "false positive" || t == "expected activity") return "ok";
             return "neutral";
         }
         private static SolidColorBrush Make(string hex) { uint v = System.Convert.ToUInt32(hex.TrimStart('#'), 16); if (hex.Length == 7) v |= 0xFF000000; SolidColorBrush b = new SolidColorBrush(Color.FromArgb((byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v)); return b; }
@@ -4413,7 +5151,7 @@ function Set-ToneColors {
 }
 
 # Columns shown as coloured labels, and words a column header keeps as written.
-$script:ToneColumns = @('Status', 'Risk', 'RiskLevel', 'Severity', 'Lifecycle', 'State', 'Result', 'RunHere')
+$script:ToneColumns = @('Status', 'Risk', 'RiskLevel', 'Severity', 'Lifecycle', 'State', 'Result', 'RunHere', 'Access', 'AgentWork', 'Verdict')
 $script:HeaderWords = @{ id = 'ID'; upn = 'UPN'; ip = 'IP'; utc = 'UTC'; mcp = 'MCP'; url = 'URL'; uri = 'URI'; api = 'API'; kql = 'KQL'; json = 'JSON'; pim = 'PIM'; entra = 'Entra'; defender = 'Defender'; azure = 'Azure'; graph = 'Graph'; intune = 'Intune'; perception = 'Perception'; microsoft = 'Microsoft'; copilot = 'Copilot' }
 
 # A column header from a property name: AgentToolCalls reads Agent tool calls, SessionId reads Session ID.
@@ -4636,7 +5374,7 @@ function Show-HomeCards {
     }
 }
 
-$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Approvals', 'Activity', 'Changes', 'Coverage')
+$script:ConsolePages = @('Home', 'Incidents', 'Sessions', 'Agents', 'Playbooks', 'Approvals', 'Activity', 'Changes', 'Coverage')
 
 function Select-ConsolePage {
     param([string]$Name)
@@ -4689,8 +5427,7 @@ function Start-PlaybookLoad {
             $script:PlaybookRows = @($data.Playbooks)
             $script:McpSessionRows = @($data.Sessions)
             $script:Data['playbooks'] = @($script:PlaybookRows); $script:DataErrors.Remove('playbooks'); Show-HomeCards
-            if (@($script:SessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
-            Show-PlaybookList; Show-SessionList
+            Show-PlaybookList; Update-SessionRows
             Set-ConsoleStatus ('{0} playbooks; {1} sessions in the period named their playbook. {2}' -f @($script:PlaybookRows).Count, @($script:McpSessionRows).Count, $data.Note).Trim()
         }
     }
@@ -4702,6 +5439,185 @@ function Start-PlaybookLoad {
         $script:McpToken = @($out)[-1]
         & $next
     }
+}
+
+# Incidents page. The list loads with the other data; the reports of finished sessions are read when the page is first opened,
+# the newest first, and the rest as their incident is selected. A finished session's report does not change, so it is read once.
+$script:IncidentData = $null
+$script:IncidentReports = @{}
+$script:ReportsReading = [Collections.Generic.HashSet[string]]::new()
+$script:ReportLimit = 40
+
+function Start-IncidentLoad {
+    if ($script:IncidentBusy) { $script:IncidentAgain = $true; return }
+    $script:IncidentBusy = $true
+    $script:Ui.IncidentCheck.IsEnabled = $false
+    Show-IncidentList
+    Start-ConsoleWork -Label 'incidents' -Command 'Get-IncidentQueue' -Arguments @{ Days = Get-PeriodDays } -OnDone {
+        param($out, $err)
+        $script:IncidentBusy = $false
+        $script:Ui.IncidentCheck.IsEnabled = $true
+        # Asked again meanwhile, for example for another period: this answer is out of date.
+        if ($script:IncidentAgain) { $script:IncidentAgain = $false; Start-IncidentLoad; return }
+        if ($err) { $script:DataErrors['incidents'] = $err }
+        else {
+            $script:DataErrors.Remove('incidents')
+            $script:IncidentData = @($out)[-1]
+            $script:Ui.IncidentChecked.Text = 'Checked {0:HH:mm} UTC' -f (Get-Date).ToUniversalTime()
+            # A report that could not be read is tried again.
+            foreach ($id in @($script:IncidentReports.Keys)) { if ($script:IncidentReports[$id].Error) { $script:IncidentReports.Remove($id) } }
+        }
+        Show-IncidentList
+        if ($script:Ui.PageIncidents.Visibility -eq 'Visible') { Start-ReportLoad }
+    }
+}
+
+# The sessions whose report the list needs next, for the incidents in the order shown.
+function Get-WantedReports {
+    param([object[]]$Incidents, [hashtable]$Reports, [int]$Max)
+    @(Get-IncidentRows -Incidents $Incidents -Reports $Reports | Where-Object { $_.AgentWork -eq 'Finished' -and -not $Reports.ContainsKey($_.SessionId) } |
+            Sort-Object { -not (Test-IncidentOpen $_) } -Stable | ForEach-Object SessionId | Select-Object -Unique -First $Max)
+}
+
+function Start-ReportLoad {
+    param([string[]]$SessionIds)
+    $ids = if ($SessionIds) { $SessionIds } else { Get-WantedReports -Incidents $script:IncidentData.Incidents -Reports $script:IncidentReports -Max ([Math]::Max(0, $script:ReportLimit - $script:IncidentReports.Count)) }
+    $ids = @($ids | Where-Object { $_ -and $script:ReportsReading.Add($_) })
+    # A few at a time, so verdicts appear as they are read.
+    for ($n = 0; $n -lt $ids.Count; $n += 10) {
+        $some = @($ids[$n..([Math]::Min($n + 9, $ids.Count - 1))])
+        Start-ConsoleWork -Label 'session reports' -Command 'Get-SessionReports' -Arguments @{ SessionIds = $some } -Context $some -OnDone {
+            param($out, $err, $asked)
+            foreach ($id in $asked) { [void]$script:ReportsReading.Remove($id) }
+            foreach ($r in @($out | Where-Object { $_ })) { $script:IncidentReports[$r.SessionId] = $r }
+            if ($err) { Set-ConsoleStatus "Session reports could not be read: $err" }
+            Show-IncidentList
+            # A report without a result makes an earlier session's report the next one to read.
+            if (-not $err -and -not $script:ReportsReading.Count) { Start-ReportLoad }
+        }
+    }
+}
+
+function Select-IncidentRows {
+    param([object[]]$Rows, [string]$Filter)
+    switch ($Filter) {
+        'Needs attention' { @($Rows | Where-Object { Test-IncidentAttention $_ }) }
+        'No agent yet' { @($Rows | Where-Object { (Test-IncidentOpen $_) -and $_.AgentWork -eq 'No agent yet' }) }
+        'All open incidents' { @($Rows | Where-Object { Test-IncidentOpen $_ }) }
+        default { @($Rows) }
+    }
+}
+
+function Get-IncidentCountText {
+    param([object[]]$Rows, [int]$Shown, [string]$Note)
+    $open = @($Rows | Where-Object { $_ -and (Test-IncidentOpen $_) })
+    $parts = @('{0:N0} of {1:N0} incidents shown' -f $Shown, @($Rows).Count; '{0:N0} open' -f $open.Count; '{0:N0} open with no agent' -f @($open | Where-Object AgentWork -EQ 'No agent yet').Count)
+    $lost = @($open | Where-Object { $_.AgentWork -in 'Did not finish', 'No report' }).Count
+    if ($lost) { $parts += '{0:N0} open where the agent got no result' -f $lost }
+    $unread = @($Rows | Where-Object { $_.AgentWork -eq 'Finished' }).Count
+    if ($unread) { $parts += '{0:N0} with a report not read yet' -f $unread }
+    (($parts -join ', ') + '. ' + $Note).Trim()
+}
+
+function Show-IncidentList {
+    $data = $script:IncidentData
+    $failure = "$($script:DataErrors['incidents'])"
+    $rows = @(if ($data) { Get-IncidentRows -Incidents $data.Incidents -Reports $script:IncidentReports })
+    if ($data) { $script:Data['incidents'] = $rows }
+    $shown = @(Select-MatchingRows -Rows (Select-IncidentRows -Rows $rows -Filter "$($script:Ui.IncidentFilter.SelectedItem.Content)") -Text $script:Ui.IncidentSearch.Text)
+    $was = "$($script:Ui.IncidentGrid.SelectedItem.IncidentId)"
+    $script:Ui.IncidentGrid.ItemsSource = $shown
+    foreach ($c in $script:Ui.IncidentGrid.Columns) { if ("$($c.SortMemberPath)" -in 'Reason', 'SuggestedActions', 'SessionId') { $c.Visibility = 'Collapsed' } }
+    if ($was) { $script:Ui.IncidentGrid.SelectedItem = $shown | Where-Object IncidentId -EQ $was | Select-Object -First 1 }
+    $script:Ui.IncidentCount.Text = if ($data) { "$(Get-IncidentCountText -Rows $rows -Shown $shown.Count -Note $data.Note)$(if ($failure) { " Not refreshed: $failure" })" }
+    elseif ($script:IncidentBusy) { 'Loading...' } elseif ($failure) { $failure } else { 'Select Check now to read the incidents.' }
+    $count = @($rows | Where-Object { Test-IncidentAttention $_ }).Count
+    $script:Ui.NavIncidents.Content = if ($count) { "Incidents ($count)" } else { 'Incidents' }
+    Show-IncidentDetail
+    Show-HomeCards
+}
+
+# What the panel beside the list says about an incident: lines of a label and a value, then the actions its report suggests.
+function Get-IncidentFacts {
+    param([object]$Incident, [object]$Row, [object]$Report)
+    $line = { param($Group, $Label, $Value, $Tone) if ("$Value") { [pscustomobject]@{ Group = $Group; Label = $Label; Value = "$Value"; Tone = $Tone } } }
+    & $line 'Agent result' 'Agent work' $Row.AgentWork 'label'
+    & $line 'Agent result' 'Why' $Row.Reason ''
+    if ($Row.AgentWork -eq 'Report ready') {
+        & $line 'Agent result' 'Verdict' $Row.Verdict 'label'
+        & $line 'Agent result' 'Confidence' $Report.Confidence ''
+        & $line 'Agent result' 'Determination' $Report.Determination ''
+        & $line 'Agent result' 'Summary' $Report.Headline ''
+    }
+    & $line 'Agent result' 'Playbook' $Row.Playbook ''
+    & $line 'Incident' 'Severity' $Row.Severity 'label'
+    & $line 'Incident' 'Status' $Row.IncidentStatus ''
+    & $line 'Incident' 'Classified as' $Incident.Classification ''
+    & $line 'Incident' 'Created' ("$($Incident.Created)" -replace 'T', ' ' -replace '(\.\d+)?Z$', ' UTC') ''
+    & $line 'Incident' 'Alerts' $Row.Alerts ''
+    & $line 'Incident' 'Assigned to' $Incident.AssignedTo ''
+    if (@($Incident.Sessions).Count -gt 1) { & $line 'Incident' 'Sessions' ('{0}, newest: {1}, {2}' -f @($Incident.Sessions).Count, $Incident.Sessions[0].Playbook, $Incident.Sessions[0].Status) '' }
+}
+
+function Show-IncidentDetail {
+    $row = $script:Ui.IncidentGrid.SelectedItem
+    $panel = $script:Ui.IncidentFacts
+    $panel.Children.Clear()
+    $script:Ui.IncidentOpen.IsEnabled = [bool]$row
+    $script:Ui.IncidentSession.IsEnabled = [bool]"$($row.SessionId)"
+    # An agent already at work, or waiting for an answer, would only be started a second time.
+    $script:Ui.IncidentRun.IsEnabled = [bool]$row -and $row.AgentWork -notin 'Working', 'Waiting for a person'
+    if (-not $row) { $script:Ui.IncidentTitle.Text = 'Select an incident'; return }
+    $incident = $script:IncidentData.Incidents | Where-Object Id -EQ $row.IncidentId | Select-Object -First 1
+    $report = if ($row.SessionId) { $script:IncidentReports[$row.SessionId] }
+    $script:Ui.IncidentTitle.Text = "Incident $($row.IncidentId): $($row.Title)"
+    $script:Ui.IncidentTitle.ToolTip = $row.Title
+    $head = { param($t) [void]$panel.Children.Add((New-ThemeText -Color 'Muted' -Property @{ Text = $t.ToUpperInvariant(); FontSize = 11; FontWeight = 'SemiBold'; Margin = '0,14,0,4' })) }
+    $facts = @(Get-IncidentFacts -Incident $incident -Row $row -Report $report)
+    $add = {
+        param($only)
+        $group = ''
+        foreach ($f in @($facts | Where-Object Group -EQ $only)) {
+            if ($f.Group -ne $group) { $group = $f.Group; & $head $group }
+            $item = New-Object Windows.Controls.DockPanel -Property @{ Margin = '0,3' }
+            $label = New-ThemeText -Color 'Muted' -Property @{ Text = $f.Label; Width = 100; VerticalAlignment = 'Top' }
+            [Windows.Controls.DockPanel]::SetDock($label, 'Left')
+            [void]$item.Children.Add($label)
+            $value = if ($f.Tone) { New-ToneLabel -Text $f.Value -Tone $f.Tone } else { New-ThemeText -Color 'Ink' -Property @{ Text = $f.Value; TextWrapping = 'Wrap' } }
+            $value.HorizontalAlignment = 'Left'
+            [void]$item.Children.Add($value)
+            [void]$panel.Children.Add($item)
+        }
+    }
+    & $add 'Agent result'
+    $steps = @($report.Actions | Where-Object { $_ })
+    if ($row.AgentWork -eq 'Report ready' -or $steps) {
+        & $head 'Suggested actions'
+        $about = if ($steps) { 'Written by the agents in their report. Check each one before you act: the console carries out none of them.' } else { 'The report has no list of steps that could be read here. Open its session and read the report under Outputs.' }
+        [void]$panel.Children.Add((New-ThemeText -Color 'Muted' -Property @{ Text = $about; TextWrapping = 'Wrap'; FontSize = 12; Margin = '0,0,0,6' }))
+        $n = 0; $group = ''
+        foreach ($s in $steps) {
+            if ($s.Group -and $s.Group -ne $group) { [void]$panel.Children.Add((New-ThemeText -Color 'Ink' -Property @{ Text = $s.Group; FontWeight = 'SemiBold'; TextWrapping = 'Wrap'; Margin = '0,8,0,2' })) }
+            $group = $s.Group; $n++
+            $box = New-Object Windows.Controls.StackPanel -Property @{ Margin = '10,6' }
+            [void]$box.Children.Add((New-ThemeText -Color 'Ink' -Property @{ Text = "$n. $($s.Step)"; TextWrapping = 'Wrap'; FontWeight = $(if ($s.Detail) { 'SemiBold' } else { 'Normal' }) }))
+            if ($s.Detail) { [void]$box.Children.Add((New-ThemeText -Color 'Muted' -Property @{ Text = $s.Detail; TextWrapping = 'Wrap'; Margin = '0,2,0,0' })) }
+            $border = New-Object Windows.Controls.Border -Property @{ BorderThickness = 1; CornerRadius = 6; Margin = '0,0,0,6'; Child = $box }
+            Set-ThemeBrush $border 'BorderBrush' 'Line'
+            [void]$panel.Children.Add($border)
+        }
+    }
+    & $add 'Incident'
+}
+
+function Open-IncidentSession {
+    $row = $script:Ui.IncidentGrid.SelectedItem
+    if (-not $row -or -not $row.SessionId) { Set-ConsoleStatus 'Select an incident an agent worked on first.'; return }
+    $incident = $script:IncidentData.Incidents | Where-Object Id -EQ $row.IncidentId | Select-Object -First 1
+    $s = $incident.Sessions | Where-Object SessionId -EQ $row.SessionId | Select-Object -First 1
+    $known = @($script:SessionRows | Where-Object { $_ -and $_.SessionId -eq $s.SessionId }) | Select-Object -First 1
+    if (-not $known) { $known = [pscustomobject][ordered]@{ Started = "$($s.Created)".Replace('T', ' ').TrimEnd('Z'); Minutes = ''; StartedBy = ''; Agents = ''; Playbook = $s.Playbook; Status = $s.Status; SessionId = $s.SessionId } }
+    Show-SessionWindow $known -Outputs:($s.State -in 'finished', 'failed')
 }
 
 # Approvals page: requests waiting for a person, read from the MCP server when the page opens and on Check now.
@@ -4763,11 +5679,80 @@ function Open-PlaybookSessions {
     Select-ConsolePage 'Sessions'
 }
 
+# The sessions Perception reports now, read with the other data, when the Sessions page opens, and again while it or another page
+# that shows them is open.
+$script:LiveSessions = $null
+$script:LiveDays = 0
+$script:LiveBusy = $false
+$script:LiveAgain = $false
+$script:LiveReadAt = [datetime]::MinValue
+$script:LiveProblem = ''
+
+function Update-SessionRows {
+    $names = @{}; foreach ($p in @($script:PlaybookRows | Where-Object { $_ -and $_.PlaybookKey })) { $names["$($p.PlaybookKey)"] = $p.Playbook }
+    $recorded = @($script:Data['sessions'] | Where-Object { $_ })
+    $script:SessionRows = @(Join-LiveSession -Rows @(ConvertTo-SessionListRow $recorded) -Live $script:LiveSessions -McpSessions $script:McpSessionRows -Names $names)
+    Show-SessionList
+}
+
+function Get-SessionCountText {
+    param([object[]]$Rows, [int]$Shown, [bool]$Loading, [bool]$Failed, [string]$Problem)
+    $rows = @($Rows | Where-Object { $_ })
+    $running = @($rows | Where-Object { Test-SessionRunning "$($_.Status)" }).Count
+    $new = @($rows | Where-Object { $null -eq $_.ModelCalls }).Count
+    $text = '{0:N0} of {1:N0} sessions{2}' -f $Shown, $rows.Count, $(if ($running) { ', {0:N0} running now' -f $running })
+    if ($Loading) { $text += '. Loading the activity records' }
+    elseif ($new -and -not $Failed) { $text += '. {0:N0} without activity records, which arrive some time after the work' -f $new }
+    if ($Problem) { $text += ". Running sessions could not be read: $Problem" }
+    $text
+}
+
 function Show-SessionList {
     $kind = "$($script:Ui.SessionInitiation.SelectedItem.Content)"
-    $rows = @(Select-MatchingRows -Rows $script:SessionRows -Text $script:Ui.SessionSearch.Text -Column 'Initiation' -Value $kind)
-    $script:Ui.SessionGrid.ItemsSource = $rows
-    $script:Ui.SessionCount.Text = Get-ListCountText -Name 'sessions' -Total @($script:SessionRows).Count -Text ('{0:N0} of {1:N0} sessions' -f $rows.Count, @($script:SessionRows).Count)
+    $all = @($script:SessionRows | Where-Object { $_ })
+    $rows = if ($kind -eq 'Running now') { @(Select-MatchingRows -Rows @($all | Where-Object { Test-SessionRunning "$($_.Status)" }) -Text $script:Ui.SessionSearch.Text) }
+    else { @(Select-MatchingRows -Rows $all -Text $script:Ui.SessionSearch.Text -Column 'Initiation' -Value $kind) }
+    $was = "$($script:Ui.SessionGrid.SelectedItem.SessionId)"
+    $script:Ui.SessionGrid.ItemsSource = @($rows)
+    if ($was) { $script:Ui.SessionGrid.SelectedItem = $rows | Where-Object SessionId -EQ $was | Select-Object -First 1 }
+    $loading = [bool]($script:RefreshPending -and $script:RefreshPending.Contains('sessions') -and -not $script:Data['sessions'])
+    $script:Ui.SessionCount.Text = Get-ListCountText -Name 'sessions' -Total $all.Count -Text (Get-SessionCountText -Rows $all -Shown @($rows).Count -Loading $loading -Failed ([bool]$script:DataErrors['sessions']) -Problem $script:LiveProblem)
+}
+
+function Get-LiveMark { param([object[]]$Rows) (@($Rows | Where-Object { $_ } | ForEach-Object { "$($_.SessionId) $($_.Status)" } | Sort-Object) -join '|') }
+
+function Start-LiveLoad {
+    if ($script:LiveBusy) { $script:LiveAgain = $true; return }
+    $script:LiveBusy = $true
+    Start-ConsoleWork -Label 'session status list' -Command 'Get-LiveSessions' -Arguments @{ Days = Get-PeriodDays } -Context (Get-PeriodDays) -OnDone {
+        param($out, $err, $days)
+        $script:LiveBusy = $false
+        $script:LiveReadAt = Get-Date
+        # Asked again meanwhile, or for another period: this answer is out of date.
+        if ($script:LiveAgain -or $days -ne (Get-PeriodDays)) { $script:LiveAgain = $false; Start-LiveLoad; return }
+        if ($err) { $script:LiveProblem = "$err".Split([Environment]::NewLine)[0]; Show-SessionList; return }
+        Write-ConsoleLog ('Sessions Perception reports: {0}, {1} running' -f @($out | Where-Object { $_ }).Count, @($out | Where-Object { $_ -and (Test-SessionRunning $_.Status) }).Count)
+        $first = $null -eq $script:LiveSessions
+        $changed = $script:LiveProblem -or $first -or (Get-LiveMark $script:LiveSessions) -ne (Get-LiveMark $out)
+        $script:LiveProblem = ''
+        $script:LiveDays = $days
+        # Nothing new: the list is left alone, so its order and place stay as they are.
+        if (-not $changed) { return }
+        $script:LiveSessions = @($out | Where-Object { $_ })
+        $script:Data['live'] = $script:LiveSessions
+        Update-SessionRows
+        Show-HomeCards
+        if (-not $first -and $script:IncidentData -and -not $script:IncidentBusy) { Start-IncidentLoad }
+    }
+}
+
+# Every minute while a session runs, else every five, and only while a page that shows sessions is open.
+function Test-LiveDue {
+    param([datetime]$Now = (Get-Date))
+    if ($script:LiveBusy -or (Get-ScopeSkipReason 'Perception.Read.All') -or "$($script:Ui.Window.WindowState)" -eq 'Minimized') { return $false }
+    if (-not @('Home', 'Incidents', 'Sessions' | Where-Object { "$($script:Ui["Page$_"].Visibility)" -eq 'Visible' }).Count) { return $false }
+    $running = @($script:LiveSessions | Where-Object { $_ -and (Test-SessionRunning $_.Status) }).Count
+    ($Now - $script:LiveReadAt).TotalSeconds -ge $(if ($running) { 55 } else { 295 })
 }
 
 # The count above a list, or why the list is empty or not up to date: still loading, or the query failed.
@@ -4806,12 +5791,12 @@ function Show-QueryView {
     $script:Ui["${Page}Count"].Text = 'Loading...'
     $label = if ($agent) { "$($view.Label) for $agent" } else { $view.Label }
     $command = if ($view.PSObject.Properties.Name -contains 'Command' -and $view.Command) { $view.Command } else { 'Invoke-NamedQuery' }
-    Start-ConsoleWork -Label $label -Command $command -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query } -OnDone {
+    Start-ConsoleWork -Label $label -Command $command -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query; PlainLists = [bool]$view.PSObject.Properties['PlainLists'] } -OnDone {
         param($out, $err, $ctx)
         # Assigned in each branch: an if-expression would turn an empty result into $null, which means still loading.
         # A view that cannot be read shows why in the note above the grid, not as a row in it.
         if ($err) { $script:ViewErrors[$ctx.Key] = Get-HuntingFailureText -Name $ctx.Query -Message $err; $script:ViewCache[$ctx.Key] = @() }
-        else { $script:ViewErrors.Remove($ctx.Key); $script:ViewCache[$ctx.Key] = @($out) }
+        else { $script:ViewErrors.Remove($ctx.Key); $script:ViewCache[$ctx.Key] = @(if ($ctx.PlainLists) { ConvertTo-PlainListRow @($out) } else { $out }) }
         Show-QueryViewRows $ctx.Page
         $unnamed = @($out | Where-Object { $null -ne $_ -and (($_.PSObject.Properties.Name -contains 'ItemType' -and $_.ItemType -eq 'Alert' -and -not "$($_.ItemName)") -or ($_.PSObject.Properties.Name -contains 'ObjectType' -and $_.ObjectType -in 'alerts_v2', 'incidents' -and -not "$($_.ObjectName)")) })
         $namer = @{ 'perception-agent-work-items' = 'Add-AlertName'; 'perception-agent-objects-touched' = 'Add-ObjectAlertName' }[$ctx.Query]
@@ -4901,18 +5886,57 @@ function Update-AgentFilters {
 function Show-AgentList {
     $rows = @(Select-MatchingRows -Rows $script:AgentRows -Text $script:Ui.AgentSearch.Text)
     $script:Ui.AgentGrid.ItemsSource = $rows
-    $script:Ui.AgentCount.Text = Get-ListCountText -Name 'inventory' -Total @($script:AgentRows).Count -Text ('{0:N0} agents' -f $rows.Count)
+    $script:Ui.AgentCount.Text = (Get-ListCountText -Name 'inventory' -Total @($script:AgentRows).Count -Text ('{0:N0} agents' -f $rows.Count)) + $(if ($script:AgentAccess) { ". Access checked at $($script:AgentAccessTime)" })
+}
+
+function Start-AgentAccessCheck {
+    $agents = @($script:Data['inventory'] | Where-Object { $_ -and $_.AgentName -and $_.AgentName -ne 'Unresolved agent user' } | Select-Object AgentName, EntraAgentID, AgentUserId, AgentUserUpn)
+    if (-not $agents) { Set-ConsoleStatus 'There are no agents to check yet. Try again once the list has loaded.'; return }
+    $script:Ui.AgentAccessCheck.IsEnabled = $false
+    Set-ConsoleStatus ('Checking the access of {0} agents. Nothing is changed.' -f $agents.Count)
+    Start-ConsoleWork -Label 'agent access' -Command 'Get-AgentAccessRows' -Arguments @{ Agents = $agents } -OnDone {
+        param($out, $err)
+        $script:Ui.AgentAccessCheck.IsEnabled = $true
+        if ($err) { Set-ConsoleStatus "The access check failed: $err"; return }
+        $script:AgentAccess = @($out)
+        $script:AgentAccessTime = '{0:HH:mm}' -f (Get-Date)
+        $script:AgentRows = @(Add-AgentAccess -Rows $script:AgentRows -Access $script:AgentAccess)
+        $was = $script:Ui.AgentGrid.SelectedItem
+        Show-AgentList
+        if ($was) { $script:Ui.AgentGrid.SelectedItem = @($script:Ui.AgentGrid.ItemsSource) | Where-Object { $_.Agent -eq $was.Agent -and $_.EntraAgentId -eq $was.EntraAgentId -and $_.AgentUser -eq $was.AgentUser } | Select-Object -First 1 }
+        Set-ConsoleStatus (Get-AccessSummary $script:AgentAccess)
+    }
+}
+
+function Get-AccessSummary {
+    param([object[]]$Access)
+    $bad = @($Access | Where-Object { $script:AccessProblems -contains $_.Access }).Count
+    $unknown = @($Access | Where-Object Access -eq 'Not checked')
+    # Without the Defender roles only identities are checked, and the reason, such as a missing permission, is the same for every agent.
+    $noRoles = $unknown | Where-Object { $_.Note -like 'The Defender roles could not be read*' } | Select-Object -First 1
+    if ($noRoles) { return $noRoles.Note }
+    $text = "Checked the access of $(@($Access).Count) agents: $bad need$(if ($bad -eq 1) { 's' }) attention."
+    if ($unknown) { $text += " $($unknown.Count) could not be checked; select an agent to see why." }
+    $text
 }
 
 # The facts of the selected agent in the side panel, in groups; each fact is a label and a value, and risk shows as a coloured label.
 function Get-AgentFacts {
-    param([object]$Row)
+    param([object]$Row, [object]$Access)
     $risk = "$($Row.RiskIndicators)"
     @(
         [pscustomobject]@{ Group = 'Identity'; Label = 'Entra agent ID'; Value = "$($Row.EntraAgentId)"; Tone = '' }
         [pscustomobject]@{ Group = 'Identity'; Label = 'Agent user'; Value = "$($Row.AgentUser)"; Tone = '' }
         [pscustomobject]@{ Group = 'Identity'; Label = 'Platform'; Value = "$($Row.Platform)"; Tone = '' }
         [pscustomobject]@{ Group = 'Identity'; Label = 'Lifecycle'; Value = "$($Row.Lifecycle)"; Tone = 'label' }
+        if ($Access) {
+            [pscustomobject]@{ Group = 'Access'; Label = 'Access'; Value = $Access.Access; Tone = 'label' }
+            [pscustomobject]@{ Group = 'Access'; Label = 'Missing'; Value = $Access.Missing; Tone = '' }
+            [pscustomobject]@{ Group = 'Access'; Label = 'Defender roles'; Value = $Access.DefenderRoles; Tone = '' }
+            [pscustomobject]@{ Group = 'Access'; Label = 'Data sources'; Value = $Access.DataSources; Tone = '' }
+            [pscustomobject]@{ Group = 'Access'; Label = 'Device groups'; Value = $Access.DeviceGroups; Tone = '' }
+            [pscustomobject]@{ Group = 'Access'; Label = 'Note'; Value = $Access.Note; Tone = '' }
+        }
         [pscustomobject]@{ Group = 'Risk'; Label = 'Active risk indicators'; Value = $(if ($risk) { $risk } else { 'None' }); Tone = $(if ($risk) { 'bad' } else { 'ok' }) }
         [pscustomobject]@{ Group = 'Risk'; Label = 'Coverage'; Value = "$($Row.Coverage)"; Tone = '' }
         [pscustomobject]@{ Group = 'Activity, last 30 days'; Label = 'Events'; Value = Format-Count $Row.Events; Tone = '' }
@@ -4941,16 +5965,19 @@ function Show-AgentDetail {
     $script:Ui.AgentPanelTitle.Text = "$($row.Agent)"
     $script:Ui.AgentPanelTitle.ToolTip = "$($row.Agent)"
     $group = ''
-    foreach ($f in Get-AgentFacts $row) {
+    $access = $script:AgentAccess | Where-Object { $_ -and $_.Agent -eq $row.Agent -and $_.EntraAgentId -eq "$($row.EntraAgentId)" -and $_.AgentUser -eq "$($row.AgentUser)" } | Select-Object -First 1
+    foreach ($f in Get-AgentFacts -Row $row -Access $access) {
         if ($f.Group -ne $group) {
             $group = $f.Group
             [void]$facts.Children.Add((New-ThemeText -Color 'Muted' -Property @{ Text = $group.ToUpperInvariant(); FontSize = 11; FontWeight = 'SemiBold'; Margin = '0,12,0,4' }))
         }
         $line = New-Object Windows.Controls.DockPanel -Property @{ Margin = '0,3' }
-        $label = New-ThemeText -Color 'Muted' -Property @{ Text = $f.Label; Width = 150; VerticalAlignment = 'Center' }
+        # What is missing and why is read in full; other values are cut short, with the whole text on hover.
+        $whole = $f.Group -eq 'Access'
+        $label = New-ThemeText -Color 'Muted' -Property @{ Text = $f.Label; Width = $(if ($whole) { 100 } else { 150 }); VerticalAlignment = $(if ($whole) { 'Top' } else { 'Center' }) }
         [Windows.Controls.DockPanel]::SetDock($label, 'Left')
         [void]$line.Children.Add($label)
-        $value = if ($f.Tone) { New-ToneLabel -Text $f.Value -Tone $f.Tone } else { New-ThemeText -Color 'Ink' -Property @{ Text = $f.Value; TextAlignment = 'Right'; TextTrimming = 'CharacterEllipsis'; ToolTip = $f.Value } }
+        $value = if ($f.Tone) { New-ToneLabel -Text $f.Value -Tone $f.Tone } else { New-ThemeText -Color 'Ink' -Property @{ Text = $f.Value; TextAlignment = 'Right'; TextTrimming = $(if ($whole) { 'None' } else { 'CharacterEllipsis' }); TextWrapping = $(if ($whole) { 'Wrap' } else { 'NoWrap' }); ToolTip = $f.Value } }
         [void]$line.Children.Add($value)
         [void]$facts.Children.Add($line)
     }
@@ -5013,7 +6040,8 @@ function Start-ConsoleRefresh {
     $days = Get-PeriodDays
     $script:Data = @{}; $script:DataErrors = @{}
     if (@($script:PlaybookRows).Count) { $script:Data['playbooks'] = @($script:PlaybookRows) }
-    $script:SessionRows = @()
+    if ($script:LiveDays -ne $days) { $script:LiveSessions = $null }
+    if ($null -ne $script:LiveSessions) { $script:Data['live'] = $script:LiveSessions }
     $queries = [ordered]@{ sessions = 'perception-sessions'; consumption = 'perception-consumption'; inventory = 'perception-agent-inventory'; mcpClients = 'perception-mcp-clients'; policyChanges = 'perception-agent-policy-changes' }
     $script:RefreshPending = [Collections.Generic.HashSet[string]]::new([string[]]@($queries.Keys))
     $script:SavedShown = @{}
@@ -5023,7 +6051,7 @@ function Start-ConsoleRefresh {
         elseif ($script:PlaybookDays -ne $days) { $script:PlaybookRows = @(); $script:McpSessionRows = @(); $script:Data.Remove('playbooks'); Show-PlaybookList }
     }
     Show-HomeCards
-    Show-SessionList
+    Update-SessionRows
     Show-AgentList
     Update-FreshnessText
     $script:Ui.AgentWork.ItemsSource = $null
@@ -5049,14 +6077,9 @@ function Start-ConsoleRefresh {
         if ($err) { $script:DataErrors[$name] = $err } else { $script:Data[$name] = @($out); $script:DataErrors.Remove($name) }
         Update-FreshnessText
         if (-not $script:RefreshPending.Count -and "$($script:Ui.StatusText.Text)" -like 'Reading the last*') { Set-ConsoleStatus ('Read the last {0} days. Times are UTC.' -f $ctx.Days) }
-        if ($err -and $name -eq 'sessions') { Show-SessionList }
+        if ($name -eq 'sessions') { Update-SessionRows }
         if ($err -and $name -eq 'inventory') { Show-AgentList }
-        if ($name -eq 'sessions' -and -not $err) {
-            $script:SessionRows = @(ConvertTo-SessionListRow @($out))
-            if (@($script:McpSessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
-            Show-SessionList
-        }
-        if ($name -eq 'inventory' -and -not $err) { $script:AgentRows = @(ConvertTo-AgentListRow @($out)); Show-AgentList; Update-AgentFilters }
+        if ($name -eq 'inventory' -and -not $err) { $script:AgentRows = @(Add-AgentAccess -Rows @(ConvertTo-AgentListRow @($out)) -Access $script:AgentAccess); Show-AgentList; Update-AgentFilters }
         if ($name -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
         Show-HomeCards
     }
@@ -5066,11 +6089,14 @@ function Start-ConsoleRefresh {
             if ($saved) { & $onData $saved.Rows '' ([pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }) $saved.SavedUtc }
         }
     }
+    # First, so what is running now does not wait behind the hunting queries.
+    Start-LiveLoad
     foreach ($k in $queries.Keys) {
         $context = [pscustomobject]@{ Name = $k; Days = $days; RefreshId = $script:RefreshId }
         $command = if ($k -eq 'policyChanges') { 'Invoke-PolicyChangeQuery' } else { 'Invoke-NamedQuery' }
         Start-ConsoleWork -Label $k -Command $command -Arguments @{ Name = $queries[$k]; Parameters = @{ window = $(if ($k -eq 'inventory') { '30d' } else { "${days}d" }) } } -OnDone $onData -Context $context
     }
+    Start-IncidentLoad
     Set-ConsoleStatus ("Reading the last {0} days. Times are UTC." -f $days)
 }
 
@@ -5153,6 +6179,174 @@ function Get-CallSessionRow {
     $found = @($script:SessionRows | Where-Object { $_ -and $_.SessionId -eq $Call.SessionId }) | Select-Object -First 1
     if ($found) { return $found }
     [pscustomobject][ordered]@{ Started = $Call.Started; Minutes = ''; StartedBy = ''; Agents = $Call.AgentName; SessionId = $Call.SessionId }
+}
+
+# What the common Microsoft Entra error codes mean. The sign-in records in Advanced Hunting hold only the code.
+$script:SignInErrors = @{
+    50034 = 'The account does not exist in this tenant'; 50053 = 'The account is locked, or the address is known as malicious'; 50055 = 'The password has expired'
+    50057 = 'The account is disabled'; 50058 = 'Not signed in yet, so a sign-in was needed'; 50074 = 'Multifactor authentication was required and not completed'
+    50076 = 'Multifactor authentication was required'; 50079 = 'The user has to register for multifactor authentication'; 50105 = 'The user is not assigned to the application'
+    50126 = 'Wrong user name or password'; 50140 = 'Interrupted by the question whether to stay signed in'; 53000 = 'Blocked by Conditional Access: the device is not compliant'
+    53001 = 'Blocked by Conditional Access: the device is not domain joined'; 53003 = 'Blocked by Conditional Access'; 65001 = 'Nobody has consented to the application'
+    65004 = 'The user declined to consent'; 70008 = 'The token has expired'; 70043 = 'The token has expired because of the sign-in frequency policy'; 700082 = 'The token has expired because it was not used'
+}
+
+# Lists that arrive as JSON text, such as ["Main Agent"], as plain text.
+function ConvertTo-PlainListRow {
+    param([object[]]$Rows)
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $o = [ordered]@{}
+        foreach ($p in $r.PSObject.Properties) { $o[$p.Name] = if ($p.Value -is [string]) { ConvertTo-ListText $p.Value } else { $p.Value } }
+        [pscustomobject]$o
+    }
+}
+
+# The policies that applied to a sign-in, by name and result. Those that did not apply are left out.
+function Format-AppliedPolicy {
+    param([string]$Json)
+    if (-not $Json) { return '' }
+    try { $all = @($Json | ConvertFrom-Json -ErrorAction Stop) } catch { return $Json }
+    if (@($all | Where-Object { $_ -and -not $_.PSObject.Properties['displayName'] }).Count) { return $Json }
+    (@($all | Where-Object { $_ -and "$($_.result)" -notin 'notApplied', 'notEnabled', 'reportOnlyNotApplied', '' } | ForEach-Object { "$($_.displayName) ($($_.result))" }) -join '; ')
+}
+
+# One sign-in as the client window shows it. A field Entra did not record stays empty, so it never reads as a no.
+function ConvertTo-ClientSignInRow {
+    param([object[]]$Rows)
+    $yesNo = { param($v) switch ("$v") { '1' { 'Yes' } '0' { 'No' } default { '' } } }
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $code = "$($r.ErrorCode)"
+        $number = 0; $known = [int]::TryParse($code, [ref]$number)
+        $risk = switch ("$($r.RiskLevel)") { '1' { 'None' } '10' { 'Low' } '50' { 'Medium' } '100' { 'High' } default { '' } }
+        [pscustomobject][ordered]@{
+            SignIn                    = $r.SignIn
+            Result                    = if ($known -and $number -eq 0) { 'Succeeded' } elseif ($code) { 'Failed' } else { '' }
+            Reason                    = if (-not $code -or ($known -and $number -eq 0)) { '' } elseif ($script:SignInErrors[$number]) { "$($script:SignInErrors[$number]) ($code)" } else { "Microsoft Entra error $code" }
+            SignInType                = if ("$($r.LogonType)" -match 'non-?interactive') { 'Automatic' } elseif ("$($r.LogonType)" -match 'interactive') { 'By the person' } else { ConvertTo-ListText $r.LogonType }
+            IpAddress                 = "$($r.IpAddress)"
+            Location                  = (@("$($r.City)", "$($r.Country)") | Where-Object { $_ }) -join ', '
+            Device                    = (@("$($r.DeviceName)", "$($r.OSPlatform)") | Where-Object { $_ }) -join ', '
+            ClientSoftware            = (@("$($r.ClientAppUsed)", "$($r.Browser)") | Where-Object { $_ }) -join ', '
+            MultifactorRequired       = if ("$($r.AuthenticationRequirement)" -match 'multi') { 'Yes' } elseif ("$($r.AuthenticationRequirement)" -match 'single') { 'No' } else { '' }
+            ConditionalAccess         = switch ("$($r.ConditionalAccessStatus)") { '0' { 'Applied' } '1' { 'Failed' } '2' { 'No policy applied' } default { '' } }
+            RiskLevel                 = $risk
+            ConditionalAccessPolicies = Format-AppliedPolicy "$($r.ConditionalAccessPolicies)"
+            RiskEvents                = ConvertTo-ListText $r.RiskEventTypes
+            RiskState                 = switch ("$($r.RiskState)") { '1' { 'Confirmed safe' } '2' { 'Remediated' } '3' { 'Dismissed' } '4' { 'At risk' } '5' { 'Confirmed compromised' } default { '' } }
+            DeviceManaged             = & $yesNo $r.IsManaged
+            DeviceCompliant           = & $yesNo $r.IsCompliant
+            DeviceTrustType           = "$($r.DeviceTrustType)"
+            GuestUser                 = switch ("$($r.IsGuestUser)") { 'true' { 'Yes' } 'false' { 'No' } '1' { 'Yes' } '0' { 'No' } default { '' } }
+            UserAgent                 = "$($r.UserAgent)"
+            CorrelationId             = "$($r.CorrelationId)"
+            RequestId                 = "$($r.RequestId)"
+        }
+    }
+}
+
+# The sentence under the client window's title.
+function Get-ClientSummary {
+    param([object[]]$Rows, [string]$Period)
+    $rows = @($Rows | Where-Object { $_ })
+    if (-not $rows.Count) { return "No sign-ins recorded in the last $Period." }
+    $distinct = { param($name) @($rows | ForEach-Object { "$($_.$name)" } | Where-Object { $_ } | Select-Object -Unique) }
+    $failed = @($rows | Where-Object Result -EQ 'Failed').Count
+    $places = & $distinct 'Location'
+    $text = '{0:N0} sign-ins in the last {1}, {2:N0} failed. IP addresses: {3:N0}.' -f $rows.Count, $Period, $failed, @(& $distinct 'IpAddress').Count
+    if ($places) { $text += ' From: {0}{1}.' -f (@($places | Select-Object -First 4) -join '; '), $(if ($places.Count -gt 4) { ' and {0} more' -f ($places.Count - 4) }) }
+    $risky = @($rows | Where-Object RiskLevel -In 'Low', 'Medium', 'High').Count
+    if ($risky) { $text += ' {0:N0} carried a sign-in risk.' -f $risky }
+    $text
+}
+
+# The sessions behind a client's row, with the playbook and status where the Sessions list has them.
+function ConvertTo-ClientSessionRow {
+    param([object[]]$Rows, [object[]]$Sessions)
+    $byId = @{}; foreach ($s in @($Sessions | Where-Object { $_ })) { $byId["$($s.SessionId)"] = $s }
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $s = $byId["$($r.SessionId)"]
+        [pscustomobject][ordered]@{
+            Started = $r.Started; MinutesAfterSignIn = $r.MinutesAfterSignIn; Playbook = "$($s.Playbook)"; Status = "$($s.Status)"
+            Agents = if ("$($s.Agents)") { $s.Agents } else { ConvertTo-ListText $r.Agents }; SignIn = $r.SignIn; SessionId = $r.SessionId
+        }
+    }
+}
+
+function Test-ClientView { "$($script:Ui.ActivityView.SelectedItem)" -eq 'MCP and API clients' }
+
+# A client's sign-ins and the sessions its user started afterwards: the records behind one row of MCP and API clients.
+function Show-ClientWindow {
+    param([object]$Row)
+    if (-not (Test-ClientView) -or -not $Row -or -not $Row.PSObject.Properties['ApplicationId']) { Set-ConsoleStatus 'Select a row in MCP and API clients first.'; return }
+    $window = (Get-ViewParameters -View (@(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-mcp-clients')[0]) -Days (Get-PeriodDays) -Agent '').window
+    Write-ConsoleLog "Opening sign-ins from $($Row.Application)"
+    $win = New-ConsoleWindow $script:ClientXaml
+    $d = Get-NamedElements -Window $win -Xaml $script:ClientXaml
+    $d['Window'] = $win; $d['SignIns'] = @(); $d['Period'] = $window -replace 'd$', ' days'
+    Enable-GridSorting $d
+    $win.Tag = $d
+    $win.Owner = $script:Ui.Window
+    $win.Title = "$($Row.Application): $($Row.User)"
+    $d.Heading.Text = "$($Row.Application): $($Row.User)"
+    $d.SubHeading.Text = "Application ID $($Row.ApplicationId)"
+    $d.Note.Text = 'Sign-ins to the Security Copilot API, which the Perception MCP server uses, from the Microsoft Entra sign-in records. Times are UTC. A field Entra did not record is empty. No record shows the requests sent over the connection.'
+    $d.SignInCount.Text = 'Loading...'; $d.StartedCount.Text = 'Loading...'
+    $filter = {
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $rows = @(Select-MatchingRows -Rows $x.SignIns -Text $x.SignInSearch.Text)
+        $x.SignInGrid.ItemsSource = $rows
+        # The list keeps to what tells sign-ins apart; every field of the selected one is beside it.
+        foreach ($c in $x.SignInGrid.Columns) { if ("$($c.SortMemberPath)" -notin 'SignIn', 'Result', 'SignInType', 'IpAddress', 'Location', 'Device', 'ConditionalAccess', 'RiskLevel') { $c.Visibility = 'Collapsed' } }
+        $x.SignInCount.Text = '{0:N0} of {1:N0} sign-ins' -f $rows.Count, @($x.SignIns).Count
+        if ($rows) { $x.SignInGrid.SelectedIndex = 0 }
+    }
+    $d['Filter'] = $filter
+    $d.SignInSearch.Add_TextChanged($filter)
+    $d.SignInGrid.Add_SelectionChanged({
+            param($s)
+            $x = [Windows.Window]::GetWindow($s).Tag; $r = $s.SelectedItem
+            $x.SignInFields.ItemsSource = @(if ($r) { $r.PSObject.Properties | Where-Object { "$($_.Value)" } | ForEach-Object { [pscustomobject]@{ Field = Get-ColumnHeader $_.Name; Value = "$($_.Value)" } } })
+        })
+    $state = { param($s) $x = [Windows.Window]::GetWindow($s).Tag; $x.OpenClientSession.IsEnabled = [bool]($x.StartedTab.IsSelected -and $x.StartedGrid.SelectedItem) }
+    $d.StartedGrid.Add_SelectionChanged($state)
+    $d.ClientTabs.Add_SelectionChanged($state)
+    $open = {
+        param($s)
+        Invoke-ConsoleAction 'Open session' {
+            $r = [Windows.Window]::GetWindow($s).Tag.StartedGrid.SelectedItem
+            if ($r) { Show-SessionWindow (Get-CallSessionRow ([pscustomobject]@{ SessionId = $r.SessionId; Started = $r.Started; AgentName = $r.Agents })) }
+        }
+    }
+    $d['Open'] = $open
+    $d.OpenClientSession.Add_Click($open)
+    $d.StartedGrid.Add_MouseDoubleClick({ param($s, $e) if (Test-RowClick $e.OriginalSource) { & ([Windows.Window]::GetWindow($s).Tag.Open) $s } })
+    Set-RowActions -Grid $d.StartedGrid -Actions @('Open session', $d.OpenClientSession)
+    $d.ExportClient.Add_Click({
+            param($s)
+            Invoke-ConsoleAction 'Export client' {
+                $x = [Windows.Window]::GetWindow($s).Tag
+                $grid, $what = if ($x.StartedTab.IsSelected) { $x.StartedGrid, 'sessions' } else { $x.SignInGrid, 'sign-ins' }
+                Save-GridRows -Rows (Get-GridRows $grid) -Name ('client-{0}-{1}.csv' -f $what, ("$($x.Window.Title)" -replace '\W+', '-').ToLowerInvariant())
+            }
+        })
+    $win.Show()
+    $parameters = @{ window = $window; userName = "$($Row.User)"; applicationId = "$($Row.ApplicationId)" }
+    Start-ConsoleWork -Label 'client sign-ins' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-mcp-client-signins'; Parameters = $parameters } -Context $d -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.SignInCount.Text = Get-HuntingFailureText -Name 'perception-mcp-client-signins' -Message $err; return }
+        $x.SignIns = @(ConvertTo-ClientSignInRow @($out))
+        $x.SubHeading.Text = "$(Get-ClientSummary -Rows $x.SignIns -Period $x.Period) $($x.SubHeading.Text)."
+        if ($x.Window.IsLoaded) { & $x.Filter $x.SignInSearch }
+    }
+    Start-ConsoleWork -Label 'client sessions' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-mcp-client-sessions'; Parameters = $parameters } -Context $d -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.StartedCount.Text = Get-HuntingFailureText -Name 'perception-mcp-client-sessions' -Message $err; return }
+        $rows = @(ConvertTo-ClientSessionRow -Rows @($out) -Sessions $script:SessionRows)
+        $x.StartedGrid.ItemsSource = $rows
+        $x.StartedTab.Header = 'Sessions started afterwards ({0:N0})' -f $rows.Count
+        $x.StartedCount.Text = if ($rows) { 'Sessions this user started within an hour of a sign-in from this client. The link is by user and time only, so one started in a portal within that hour is listed too.' } else { 'This user started no session within an hour of a sign-in from this client.' }
+    }
 }
 
 function Test-ToolCallView {
@@ -5346,17 +6540,20 @@ function Show-StartResult {
     $x.RunNote.Text = "Started session $($Result.SessionId) ($($Result.Status))."
     Set-ConsoleStatus "Started Perception session $($Result.SessionId). Runs in the side menu shows its progress."
     Add-ConsoleRun -SessionId $Result.SessionId -Playbook $Context.Playbook -InputText $Context.What -Status $Result.Status
+    Start-LiveLoad
+    if ($script:IncidentData) { Start-IncidentLoad }
     Show-LaterMessage -Title $title -Open $Result.Link -Text "The session started.`n`nPlaybook: $($Context.Playbook)`nSession id: $($Result.SessionId)`nStatus: $($Result.Status)`n`nThe console checks it every 30 seconds while it is open and shows a Windows notification when it finishes; Runs in the side menu lists it with its results.`n`nOpen it in the Defender portal too?"
 }
 
 # $Key is the playbook to show first, such as the one selected on the Playbooks page.
 function Show-RunWindow {
-    param([string]$Key)
+    param([string]$Key, [string]$Kind, [string]$Value)
     if (-not $AllowRun) { return }
     $win = New-ConsoleWindow $script:RunXaml
     $d = Get-NamedElements -Window $win -Xaml $script:RunXaml
     $d['Window'] = $win
     $d['Key'] = $Key
+    $d['Preset'] = @{ Kind = $Kind; Value = $Value }
     $win.Tag = $d
     $win.Owner = $script:Ui.Window
     $consent = Get-ScopeSkipReason $script:RunScope
@@ -5489,7 +6686,14 @@ function Show-RunWindow {
         $x.RunPlaybook.ItemsSource = @($rows | Sort-Object @{ Expression = { -not $_.CanRun } }, Playbook)
         $x.RunNote.Text = '{0} of {1} playbooks can be started here.' -f @($rows | Where-Object CanRun).Count, $rows.Count
         $first = $rows | Where-Object { $x.Key -and $_.UniqueName -eq $x.Key } | Select-Object -First 1
-        if ($first) { $x.RunPlaybook.SelectedItem = $first } elseif ($rows) { $x.RunPlaybook.SelectedIndex = 0 }
+        if ($first) { $x.RunPlaybook.SelectedItem = $first }
+        # Opened for one input, no other playbook is offered in its place.
+        elseif ($x.Preset.Value) { $x.RunNote.Text = "This tenant does not offer the playbook $(Get-PlaybookTitle $x.Key)."; return }
+        elseif ($rows) { $x.RunPlaybook.SelectedIndex = 0 }
+        if ($x.Preset.Value -and $first.CanRun) {
+            $kind = @($x.RunKind.ItemsSource | Where-Object Kind -EQ $x.Preset.Kind)[0]
+            if ($kind) { $x.RunKind.SelectedItem = $kind; $x.RunValue.Text = $x.Preset.Value }
+        }
     }
 }
 
@@ -5602,6 +6806,7 @@ function Confirm-SessionStop {
         $result = @($out)[-1]
         Write-ConsoleLog ('Stop: session {0}, requested {1}, status {2}' -f $id, $result.Requested, $result.Status)
         Set-ConsoleStatus (Get-StopResultText $result)
+        Start-LiveLoad
         if (@($script:Runs | Where-Object SessionId -EQ "$id".ToLowerInvariant()).Count) { Start-RunPoll -All }
     }
 }
@@ -5627,7 +6832,7 @@ function Start-RunPoll {
         foreach ($r in $merged.Finished) {
             Write-ConsoleLog "Run: session $($r.SessionId) $($r.Status), $($r.Outputs) outputs"
         }
-        if ($merged.Finished) { Show-RunNotice $merged.Finished }
+        if ($merged.Finished) { Show-RunNotice $merged.Finished; Start-LiveLoad; if ($script:IncidentData) { Start-IncidentLoad } }
         Update-RunsView
     }
 }
@@ -5658,8 +6863,10 @@ function Get-SessionLabels {
     param([object]$Row)
     $out = [Collections.Generic.List[object]]::new()
     $add = { param($Text, $Tone, $Tip) if ("$Text") { $out.Add([pscustomobject]@{ Text = "$Text"; Tone = $Tone; Tip = $Tip }) } }
-    if ("$($Row.Status)") { & $add $Row.Status 'label' 'Status from the Perception MCP server' }
+    if ("$($Row.Status)") { & $add $Row.Status 'label' 'Status from Perception' }
     if ("$($Row.StartedBy)") { & $add 'Started by a person' 'accent' "Started by $($Row.StartedBy)" }
+    elseif ("$($Row.Initiation)" -eq 'Started by a user') { & $add 'Started by a person' 'accent' 'Perception does not name the person' }
+    elseif ("$($Row.Initiation)" -eq 'Not known yet') { & $add 'Starter not known yet' 'neutral' 'The activity records, which say who started the session, have not arrived' }
     elseif (-not $Row.PSObject.Properties['Initiation']) { & $add 'Starter not known' 'neutral' 'This session is not in the Sessions list, which says who started each session' }
     else { & $add 'Automated or started by an agent' 'neutral' 'No person started this session' }
     if ("$($Row.Playbook)") { & $add "Playbook: $($Row.Playbook)" 'neutral' 'The playbook this session ran' }
@@ -5684,7 +6891,7 @@ function Show-SessionWindow {
     $win.Title = "Session $($Row.SessionId)"
     $d.Heading.Text = "Session $($Row.SessionId)"
     foreach ($l in Get-SessionLabels $Row) { $box = New-ToneLabel -Text $l.Text -Tone $l.Tone; $box.Margin = '0,0,6,4'; $box.HorizontalAlignment = 'Left'; $box.ToolTip = $l.Tip; [void]$d.HeaderLabels.Children.Add($box) }
-    $starter = if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } elseif ($Row.PSObject.Properties['Initiation']) { 'Started by an agent or automation.' } else { 'Who started it is not known here.' }
+    $starter = if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } elseif ("$($Row.Initiation)" -eq 'Started by a user') { 'Started by a person.' } elseif ("$($Row.Initiation)" -eq 'Not known yet') { 'Who started it is not known yet.' } elseif ($Row.PSObject.Properties['Initiation']) { 'Started by an agent or automation.' } else { 'Who started it is not known here.' }
     $d.SubHeading.Text = "$(if ("$($Row.Started)") { "Started $($Row.Started) UTC" } else { 'Start time not known' })$(if ("$($Row.Minutes)") { ", $($Row.Minutes) minutes" }). $starter$(if ("$($Row.Agents)") { " Agents: $($Row.Agents)." } elseif ("$($Row.Playbook)") { " Playbook: $($Row.Playbook)." })"
     $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
@@ -5698,7 +6905,7 @@ function Show-SessionWindow {
         $x = [Windows.Window]::GetWindow($s).Tag
         $rows = @(Select-MatchingRows -Rows $x.Timeline -Text $x.TimelineSearch.Text -Column 'Source' -Value "$($x.TimelineSource.SelectedItem)")
         $x.TimelineGrid.ItemsSource = $rows
-        $x.TimelineCount.Text = '{0:N0} of {1:N0} events' -f $rows.Count, @($x.Timeline).Count
+        $x.TimelineCount.Text = if ($x['TimelineRead'] -and -not @($x.Timeline).Count) { 'No activity records for this session. They arrive some time after the work; the transcript is there sooner.' } else { '{0:N0} of {1:N0} events' -f $rows.Count, @($x.Timeline).Count }
     }
     $d['Filter'] = $filter
     $d.TimelineSearch.Add_TextChanged($filter)
@@ -5740,6 +6947,7 @@ function Show-SessionWindow {
         param($out, $err, $x)
         if ($err) { $x.TimelineCount.Text = "The timeline could not be read: $err"; return }
         $x.Timeline = @($out | Where-Object { $null -ne $_ })
+        $x['TimelineRead'] = $true
         $sources = @('All') + @($x.Timeline | Select-Object -ExpandProperty Source -Unique | Sort-Object)
         $x.TimelineSource.ItemsSource = $sources
         $x.TimelineSource.SelectedIndex = 0
@@ -5991,12 +7199,29 @@ function Show-Console {
     $script:Ui.NotCollected.ItemsSource = @($script:NotCollected | ForEach-Object { "- $_" })
 
     $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
-    $script:Ui.NavSessions.Add_Checked({ Select-ConsolePage 'Sessions' })
+    $script:Ui.NavSessions.Add_Checked({ Select-ConsolePage 'Sessions'; if (Test-LiveDue) { Start-LiveLoad } })
     $script:Ui.NavCoverage.Add_Checked({ Select-ConsolePage 'Coverage' })
+    $script:Ui.NavIncidents.Add_Checked({ Invoke-ConsoleAction 'Open Incidents' { Select-ConsolePage 'Incidents'; if ($script:IncidentData) { Start-ReportLoad } } })
+    $script:Ui.IncidentCheck.Add_Click({ Invoke-ConsoleAction 'Check incidents' { Start-IncidentLoad } })
+    $script:Ui.IncidentSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search incidents' { Show-IncidentList } })
+    $script:Ui.IncidentFilter.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Filter incidents' { Show-IncidentList } } })
+    $script:Ui.IncidentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select incident' {
+                $r = $script:Ui.IncidentGrid.SelectedItem
+                Show-IncidentDetail
+                if ($r -and $r.AgentWork -eq 'Finished' -and -not $script:IncidentReports.ContainsKey($r.SessionId)) { Start-ReportLoad -SessionIds $r.SessionId }
+            } })
+    $script:Ui.IncidentOpen.Add_Click({ Invoke-ConsoleAction 'Open incident in Defender' { $r = $script:Ui.IncidentGrid.SelectedItem; if ($r) { Open-Url ($script:IncidentData.Incidents | Where-Object Id -EQ $r.IncidentId | Select-Object -First 1).Link } } })
+    $script:Ui.IncidentSession.Add_Click({ Invoke-ConsoleAction 'Open incident session' { Open-IncidentSession } })
+    $script:Ui.IncidentRun.Add_Click({ Invoke-ConsoleAction 'Investigate incident' { $r = $script:Ui.IncidentGrid.SelectedItem; if ($r) { Show-RunWindow -Key $script:InvestigateKey -Kind 'defenderIncidentId' -Value $r.IncidentId } } })
+    $script:Ui.IncidentGrid.Add_MouseDoubleClick({ param($s, $e) if (-not (Test-RowClick $e.OriginalSource)) { return }; Invoke-ConsoleAction 'Open incident session' { Open-IncidentSession } })
+    $script:Ui.IncidentExport.Add_Click({ Invoke-ConsoleAction 'Export incidents' { Save-GridRows -Rows (Get-GridRows $script:Ui.IncidentGrid) -Name 'perception-incidents.csv' } })
+    Set-RowActions -Grid $script:Ui.IncidentGrid -Actions @(@('Its session', $script:Ui.IncidentSession), @('Open in Defender', $script:Ui.IncidentOpen), @('Investigate...', $script:Ui.IncidentRun))
     $script:Ui.NavAgents.Add_Checked({ Invoke-ConsoleAction 'Open Agents' { Select-ConsolePage 'Agents' } })
     $script:Ui.NavActivity.Add_Checked({ Invoke-ConsoleAction 'Open Activity' { Select-ConsolePage 'Activity' } })
     $script:Ui.NavChanges.Add_Checked({ Invoke-ConsoleAction 'Open Changes' { Select-ConsolePage 'Changes' } })
     $script:AgentRows = @()
+    $script:AgentAccess = @()
+    $script:AgentAccessTime = ''
     foreach ($page in 'Activity', 'Changes') {
         Initialize-QueryPage $page
         $script:Ui["${page}View"].Add_SelectionChanged({ param($s) if ($script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Change view' { Show-QueryView ($s.Name -replace 'View$', '') } } })
@@ -6006,19 +7231,26 @@ function Show-Console {
     }
     $script:Ui.ActivityCalls.Add_Click({ Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } })
     $script:Ui.ActivityGrid.Add_MouseDoubleClick({ param($s, $e) if ((Test-ToolCallView) -and (Test-RowClick $e.OriginalSource)) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
-    $script:Ui.ActivityView.Add_SelectionChanged({ $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' } })
-    $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
+    $script:Ui.ActivityClient.Add_Click({ Invoke-ConsoleAction 'Client details' { Show-ClientWindow $script:Ui.ActivityGrid.SelectedItem } })
+    $script:Ui.ActivityGrid.Add_MouseDoubleClick({ param($s, $e) if ((Test-ClientView) -and (Test-RowClick $e.OriginalSource)) { Invoke-ConsoleAction 'Client details' { Show-ClientWindow $script:Ui.ActivityGrid.SelectedItem } } })
+    $showButtons = {
+        $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
+        $script:Ui.ActivityClient.Visibility = if (Test-ClientView) { 'Visible' } else { 'Collapsed' }
+    }
+    $script:Ui.ActivityView.Add_SelectionChanged($showButtons)
+    & $showButtons
     Set-RowActions -Grid $script:Ui.SessionGrid -Actions @(@('Details...', $script:Ui.OpenSession), @('Open in Defender', $script:Ui.OpenDefender), @('Stop session', $script:Ui.SessionStop))
     if ($AllowRun) { $script:Ui.SessionStop.Visibility = 'Visible' }
     $script:Ui.SessionStop.Add_Click({ Invoke-ConsoleAction 'Stop session' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Start-SessionStop -SessionId $r.SessionId -What "Started $($r.Started) UTC. Agents: $($r.Agents)." } else { Set-ConsoleStatus 'Select a session first.' } } })
     Set-RowActions -Grid $script:Ui.AgentGrid -Actions @(@('Its sessions', $script:Ui.AgentSessions), @('Its activity', $script:Ui.AgentActivity), @('Its risks', $script:Ui.AgentRisks))
     Set-RowActions -Grid $script:Ui.PlaybookGrid -Actions @(@('Its sessions', $script:Ui.PlaybookSessions), @('Open in Defender', $script:Ui.PlaybookOpen), @('Run playbook...', $script:Ui.PlaybookRun))
-    Set-RowActions -Grid $script:Ui.ActivityGrid -Actions @('Calls...', $script:Ui.ActivityCalls)
+    Set-RowActions -Grid $script:Ui.ActivityGrid -Actions @(@('Calls...', $script:Ui.ActivityCalls), @('Details...', $script:Ui.ActivityClient))
     $script:Ui.AgentSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search agents' { Show-AgentList } })
     $script:Ui.AgentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select agent' { Show-AgentDetail } })
     $script:Ui.AgentActivity.Add_Click({ Invoke-ConsoleAction 'Agent activity' { Open-AgentActivity } })
     $script:Ui.AgentSessions.Add_Click({ Invoke-ConsoleAction 'Agent sessions' { Open-AgentSessions } })
     $script:Ui.AgentRisks.Add_Click({ Invoke-ConsoleAction 'Agent risks' { Open-AgentRisks } })
+    $script:Ui.AgentAccessCheck.Add_Click({ Invoke-ConsoleAction 'Check access' { Start-AgentAccessCheck } })
     $script:Ui.AgentExport.Add_Click({ Invoke-ConsoleAction 'Export agents' { Save-GridRows -Rows (Get-GridRows $script:Ui.AgentGrid) -Name 'perception-agents.csv' } })
     Update-ThemeButton
     $script:Ui.ThemeButton.Add_Click({ param($s) $button = $s; Invoke-ConsoleAction 'Theme' { (New-ThemeMenu -Button $button).IsOpen = $true } })
@@ -6044,6 +7276,7 @@ function Show-Console {
     Set-RowActions -Grid $script:Ui.ApprovalGrid -Actions @(@('Open in Defender', $script:Ui.ApprovalOpen), @('Details...', $script:Ui.ApprovalSession))
     if ($AllowRun) {
         $script:Ui.PlaybookRun.Visibility = 'Visible'
+        $script:Ui.IncidentRun.Visibility = 'Visible'
         $script:Ui.RunModeBadge.Visibility = 'Visible'
         $script:Ui.PlaybookRun.Add_Click({ Invoke-ConsoleAction 'Run playbook' { Show-RunWindow -Key "$($script:Ui.PlaybookGrid.SelectedItem.PlaybookKey)" } })
         Write-ConsoleLog 'Run mode is on'
@@ -6059,7 +7292,7 @@ function Show-Console {
     Update-RunsView
     $runTimer = New-Object Windows.Threading.DispatcherTimer
     $runTimer.Interval = [TimeSpan]::FromSeconds(30)
-    $runTimer.Add_Tick({ Start-RunPoll })
+    $runTimer.Add_Tick({ Start-RunPoll; if (Test-LiveDue) { Start-LiveLoad } })
     $runTimer.Start()
     $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows (Get-GridRows $script:Ui.SessionGrid) -Name 'perception-sessions.csv' } })
 

@@ -62,7 +62,8 @@ Describe 'Get-RequiredScope' {
     It 'asks for every read permission at sign-in, and never a write permission' {
         $s = Get-RequiredScope -Mode 'SignIn'
         $s | Should -Contain 'AuditLogsQuery.Read.All'
-        $s | Where-Object { $_ -notmatch '\.Read\.All$' } | Should -BeNullOrEmpty
+        $s | Should -Contain 'RoleManagement.Read.Defender'
+        $s | Where-Object { $_ -notmatch '\.Read\.(All|Defender)$' } | Should -BeNullOrEmpty
     }
 }
 
@@ -1081,6 +1082,10 @@ Describe 'Grid columns' {
         [PerceptionAudit.ToneConverter]::Tone('running') | Should -Be 'run'
         [PerceptionAudit.ToneConverter]::Tone('skipped') | Should -Be 'neutral'
         [PerceptionAudit.ToneConverter]::Tone('') | Should -Be ''
+        [PerceptionAudit.ToneConverter]::Tone('OK') | Should -Be 'ok'
+        foreach ($t in 'Missing permissions', 'No role', 'Blocked') { [PerceptionAudit.ToneConverter]::Tone($t) | Should -Be 'bad' }
+        foreach ($t in 'Check by hand', 'Not found', 'Not checked') { [PerceptionAudit.ToneConverter]::Tone($t) | Should -Be 'warn' }
+        foreach ($t in 'No published list', 'Separate setup') { [PerceptionAudit.ToneConverter]::Tone($t) | Should -Be 'neutral' }
     }
     It 'loads the main window with its theme' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
         Add-Type -AssemblyName PresentationFramework
@@ -2217,5 +2222,512 @@ Describe 'Console messages' {
         $x['Unconfirmed'] | Should -Not -BeNullOrEmpty
         Show-StartResult -Result ([pscustomobject]@{ SessionId = 's-1'; Status = 'running'; Link = 'https://security.microsoft.com/perception/session/s-1' }) -Context $context
         Should -Invoke Add-ConsoleRun -Times 1 -Exactly -ParameterFilter { $Playbook -eq 'Triage alert' -and $InputText -eq 'Alert id: a1' }
+    }
+}
+
+Describe 'Agent access' {
+    BeforeAll {
+        function New-Role([string]$Id, [string]$Name, [string[]]$Actions) { [pscustomobject]@{ id = $Id; displayName = $Name; rolePermissions = @([pscustomobject]@{ allowedResourceActions = $Actions }) } }
+        function New-Grant([string]$Role, [string[]]$To, [string[]]$Scope = '/') { [pscustomobject]@{ roleDefinitionId = $Role; principalIds = $To; appScopeIds = $Scope } }
+        function New-Principal([string]$Id, [string]$State = 'Enabled', [object[]]$Groups = @(), [string[]]$EntraRoles = @()) {
+            [pscustomobject]@{ Id = $Id; State = $State; Groups = $Groups; EntraRoles = $EntraRoles; MembershipRead = $true; RolesHidden = $false; Error = '' }
+        }
+        $basics = 'microsoft.xdr/secops/securitydata/basics/read'
+        $definitions = @(
+            New-Role 'r-basics' 'Contoso basics' $basics
+            New-Role 'r-secops' 'Contoso operations' 'microsoft.xdr/secops/*/read', 'microsoft.xdr/secops/*/manage'
+            New-Role 'r-posture' 'Contoso posture' $basics, 'microsoft.xdr/securityposture/*/read'
+        )
+        function Get-Row([string]$Agent, [object[]]$Assignments, [object]$Identity = (New-Principal 'sp-1'), [object]$User = (New-Principal 'user-1'), [string]$RoleError) {
+            Get-AgentAccessRow -Agent ([pscustomobject]@{ AgentName = $Agent; EntraAgentID = 'app-1'; AgentUserUpn = 'agent@contoso.com' }) -Identity $Identity -User $User -Definitions $definitions -Assignments $Assignments -RoleError $RoleError
+        }
+    }
+    It 'names an action for every permission an agent needs' {
+        foreach ($n in $script:AgentNeeds.Values) { foreach ($p in @($n.Permissions) + @($n.Email | Where-Object { $_ })) { $script:DefenderActions[$p] | Should -Match '^microsoft\.xdr/.+/(read|manage)$' } }
+    }
+    It 'matches an exact action, a wildcard, a whole group, and read under manage' {
+        Test-DefenderAction -Granted $basics -Needed $basics | Should -BeTrue
+        Test-DefenderAction -Granted 'microsoft.xdr/secops/*/read' -Needed $basics | Should -BeTrue
+        Test-DefenderAction -Granted 'microsoft.xdr/secops/rawdata/read' -Needed 'microsoft.xdr/secops/rawdata/huntingschema/read' | Should -BeTrue
+        Test-DefenderAction -Granted 'microsoft.xdr/secops/securitydata/manage' -Needed $basics | Should -BeTrue
+    }
+    It 'does not match manage with read, another group, a narrower action or nothing' {
+        Test-DefenderAction -Granted 'microsoft.xdr/secops/*/read' -Needed 'microsoft.xdr/secops/securitydata/alerts/manage' | Should -BeFalse
+        Test-DefenderAction -Granted 'microsoft.xdr/securityposture/*/read' -Needed $basics | Should -BeFalse
+        Test-DefenderAction -Granted 'microsoft.xdr/secops/securitydata/basics/more/read' -Needed $basics | Should -BeFalse
+        Test-DefenderAction -Granted @() -Needed $basics | Should -BeFalse
+        Test-DefenderAction -Granted 'read' -Needed $basics | Should -BeFalse
+    }
+    It 'finds a role given to the agent user, and names what the role lacks' {
+        $r = Get-Row 'Triage Agent' (New-Grant 'r-basics' 'user-1')
+        $r.Access | Should -Be 'Missing permissions'
+        $r.Missing | Should -Be 'Security Copilot (read), Alerts (manage)'
+        $r.DefenderRoles | Should -Be 'Contoso basics'
+        $r.DataSources | Should -Be 'All'
+        $r.Note | Should -Match 'To triage email alerts it also needs'
+    }
+    It 'finds a role given through a group, and joins the roles an agent holds' {
+        $user = New-Principal 'user-1' -Groups ([pscustomobject]@{ id = 'g-1'; displayName = 'Contoso agents' })
+        $r = Get-Row 'Triage Agent' @((New-Grant 'r-secops' 'g-1' 'Mde', 'Mdo'), (New-Grant 'r-basics' 'sp-1' 'Mde')) -User $user
+        $r.Access | Should -Be 'OK'
+        $r.Missing | Should -Be ''
+        $r.DefenderRoles | Should -Be 'Contoso basics, Contoso operations'
+        $r.DataSources | Should -Be 'Defender for Endpoint, Defender for Office 365'
+        $r.DeviceGroups | Should -Match '^Through Contoso agents,'
+    }
+    It 'says when an agent has no role and no security group' {
+        $r = Get-Row 'Threat Intelligence Agent' (New-Grant 'r-basics' 'someone-else')
+        $r.Access | Should -Be 'No role'
+        $r.DeviceGroups | Should -Match '^None'
+    }
+    It 'does not report a missing role while the agent user or its groups are unknown' {
+        $noUser = [pscustomobject]@{ Id = ''; State = 'None'; Groups = @(); EntraRoles = @(); MembershipRead = $false; RolesHidden = $false; Error = '' }
+        (Get-Row 'Triage Agent' @() -User $noUser).Access | Should -Be 'Not checked'
+        (Get-Row 'Triage Agent' (New-Grant 'r-basics' 'sp-1') -User $noUser).Access | Should -Be 'Not checked'
+        $unread = New-Principal 'user-1'; $unread.MembershipRead = $false
+        (Get-Row 'Triage Agent' @() -User $unread).Note | Should -Match 'its groups could not be read'
+    }
+    It 'sends an agent with an Entra security role to a check by hand' {
+        $r = Get-Row 'Attack Investigation Agent' @() -User (New-Principal 'user-1' -EntraRoles 'Security Reader')
+        $r.Access | Should -Be 'Check by hand'
+        $r.Note | Should -Match 'Security Reader in Entra'
+    }
+    It 'puts a disabled or removed identity before anything else' {
+        $r = Get-Row 'Threat Intelligence Agent' (New-Grant 'r-basics' 'user-1') -User (New-Principal 'user-1' 'Disabled')
+        $r.Access | Should -Be 'Blocked'
+        $r.Note | Should -Match '^Its agent user is disabled'
+        (Get-Row 'Recon Agent' @() -Identity (New-Principal 'sp-1' 'Disabled')).Access | Should -Be 'Blocked'
+        (Get-Row 'Threat Intelligence Agent' (New-Grant 'r-basics' 'user-1') -Identity (New-Principal 'sp-1' 'Not found')).Access | Should -Be 'Not found'
+        (Get-Row 'Threat Intelligence Agent' (New-Grant 'r-basics' 'user-1') -Identity (New-Principal 'sp-1' 'Not read')).Access | Should -Be 'Check by hand'
+    }
+    It 'asks for Security Reader on the identity of the Risk Reduction Agent itself' {
+        $grant = New-Grant 'r-posture' 'user-1'
+        $r = Get-Row 'Risk Reduction Agent' $grant -User (New-Principal 'user-1' -EntraRoles 'Security Reader')
+        $r.Access | Should -Be 'Missing permissions'
+        $r.Missing | Should -Match '^Security Reader in Entra'
+        (Get-Row 'Risk Reduction Agent' $grant -Identity (New-Principal 'sp-1' -EntraRoles 'Security Reader')).Access | Should -Be 'OK'
+        $hidden = New-Principal 'sp-1'; $hidden.RolesHidden = $true
+        (Get-Row 'Risk Reduction Agent' $grant -Identity $hidden).Access | Should -Be 'Check by hand'
+    }
+    It 'calls nothing missing for an agent without a published list or with its own setup' {
+        $r = Get-Row 'Posture Prioritization Agent' (New-Grant 'r-basics' 'user-1')
+        $r.Access | Should -Be 'No published list'
+        $r.Missing | Should -Be ''
+        (Get-Row 'Posture Prioritization Agent' @()).Access | Should -Be 'Check by hand'
+        (Get-Row 'Recon Agent' @()).Access | Should -Be 'Separate setup'
+    }
+    It 'reads the roles once, and says which permission is missing when they cannot be read' {
+        $script:MissingScopes = @('RoleManagement.Read.Defender')
+        Mock Get-GraphAll { throw 'Forbidden' }
+        Mock Get-AgentPrincipal { New-Principal $Id }
+        $agents = 1..2 | ForEach-Object { [pscustomobject]@{ AgentName = 'Triage Agent'; EntraAgentID = "app-$_"; AgentUserId = "user-$_"; AgentUserUpn = '' } }
+        $rows = @(Get-AgentAccessRows -Agents $agents)
+        $script:MissingScopes = @()
+        $rows.Access | Should -Be 'Not checked', 'Not checked'
+        $rows[0].Note | Should -Match 'RoleManagement\.Read\.Defender has not been consented'
+        Should -Invoke Get-GraphAll -Times 1 -Exactly
+    }
+    It 'reads an identity by application id and then by object id' {
+        Mock Invoke-Graph { if ($Uri -match 'appId=') { throw 'NotFound (Not Found). | Request_ResourceNotFound: no such object' }; [pscustomobject]@{ id = 'sp-9'; accountEnabled = $false } }
+        Mock Get-GraphAll { @(
+                [pscustomobject]@{ '@odata.type' = '#microsoft.graph.group'; id = 'g-1'; displayName = 'Contoso agents'; securityEnabled = $true }
+                [pscustomobject]@{ '@odata.type' = '#microsoft.graph.group'; id = 'g-2'; displayName = 'Contoso news'; securityEnabled = $false }
+                [pscustomobject]@{ '@odata.type' = '#microsoft.graph.directoryRole'; id = 'd-1'; roleTemplateId = '5d6b6bb7-de71-4623-b4af-96380a352509' }) }
+        $p = Get-AgentPrincipal -Kind servicePrincipals -Id 'app-9'
+        $p.Id | Should -Be 'sp-9'
+        $p.State | Should -Be 'Disabled'
+        @($p.Groups).id | Should -Be 'g-1'
+        $p.EntraRoles | Should -Be 'Security Reader'
+        $p.RolesHidden | Should -BeFalse
+    }
+    It 'tells an identity that is gone from one it could not read' {
+        Mock Invoke-Graph { throw 'NotFound (Not Found). | Request_ResourceNotFound: no such object' }
+        (Get-AgentPrincipal -Kind users -Id 'user-1').State | Should -Be 'Not found'
+        Mock Invoke-Graph { throw 'Forbidden (Forbidden). | Authorization_RequestDenied: no' }
+        (Get-AgentPrincipal -Kind users -Id 'user-1').State | Should -Be 'Not read'
+        (Get-AgentPrincipal -Kind users -Id '').State | Should -Be 'None'
+    }
+    It 'adds the result to the list and the panel only after a check' {
+        $list = @([pscustomobject]@{ Agent = 'Triage Agent'; EntraAgentId = 'app-1'; AgentUser = 'agent@contoso.com' }, [pscustomobject]@{ Agent = 'Recon Agent'; EntraAgentId = 'app-2'; AgentUser = '' })
+        @(Add-AgentAccess -Rows $list -Access @())[0].PSObject.Properties.Name | Should -Not -Contain 'Access'
+        $row = Get-Row 'Triage Agent' (New-Grant 'r-basics' 'user-1')
+        $shown = @(Add-AgentAccess -Rows $list -Access $row)
+        $shown.Access | Should -Be 'Missing permissions', 'Not checked'
+        @($shown[0].PSObject.Properties.Name)[0..2] | Should -Be 'Agent', 'Access', 'Missing'
+        @(Add-AgentAccess -Rows $shown -Access $row).Access | Should -Be 'Missing permissions', 'Not checked'
+        $facts = @(Get-AgentFacts -Row $list[0] -Access $row)
+        ($facts | Where-Object Label -eq 'Missing').Value | Should -Be 'Security Copilot (read), Alerts (manage)'
+        $unknown = [pscustomobject]@{ Access = 'Not checked'; Note = 'No permission.' }
+        Get-AccessSummary @($row, $unknown) | Should -Be 'Checked the access of 2 agents: 1 needs attention. 1 could not be checked; select an agent to see why.'
+        $unknown.Note = 'The Defender roles could not be read: no permission.'
+        Get-AccessSummary @($row, $unknown) | Should -Be 'The Defender roles could not be read: no permission.'
+    }
+}
+
+Describe 'Incident reports' {
+    BeforeAll {
+        function New-Output([string]$Text, [string]$Kind = 'artifact') { [pscustomobject]@{ Kind = $Kind; Text = $Text } }
+        function Read-Report([object[]]$Outputs) { ConvertTo-SessionReport -SessionId 's' -Outputs $Outputs -Total @($Outputs).Count }
+        $investigation = "# Investigation Report - Incident 12345`n`n## Verdict`n`n**Incident Classification:** True Positive`n**Incident Determination:** Multi-staged attack`n**Confidence:** High`n`n## Summary`n`nAn account was used from two places.`n`n## Key findings`n`n- Not a step.`n`n## Recommended response`n`n- Revoke the active sessions.`n- **Remove the forwarding rule.** It still sends mail out.`n  - Check the other mailboxes.`n`n## Appendix`n`n- Not a step either."
+    }
+    It 'reads the verdict, confidence, summary and steps of an investigation report' {
+        $r = Read-Report (New-Output $investigation)
+        $r.Verdict | Should -Be 'True positive'
+        $r.Confidence | Should -Be 'High'
+        $r.Determination | Should -Be 'Multi-staged attack'
+        $r.Headline | Should -Be 'An account was used from two places.'
+        $r.Problem | Should -BeNullOrEmpty
+        @($r.Actions.Step) | Should -Be @('Revoke the active sessions.', 'Remove the forwarding rule')
+        $r.Actions[1].Detail | Should -Be 'It still sends mail out. Check the other mailboxes.'
+    }
+    It 'reads <Name>' -ForEach @(
+        @{ Name = 'a table row'; Text = "| Field | Value |`n|---|---|`n| Classification | False positive |`n| Confidence | Medium |"; Verdict = 'False positive'; Confidence = 'Medium' }
+        @{ Name = 'a heading with the verdict'; Text = "## Verdict: Benign positive (low confidence)"; Verdict = 'Expected activity'; Confidence = 'Low' }
+        @{ Name = 'the first line of a verdict section'; Text = "## 1. Verdict and summary`n`nLikely true positive. A mailbox was read."; Verdict = 'True positive'; Confidence = '' }
+        @{ Name = 'a title'; Text = "# Incident 12: False Positive"; Verdict = 'False positive'; Confidence = '' }
+        @{ Name = 'an open verdict'; Text = '- **Classification:** Not set'; Verdict = 'Undetermined'; Confidence = '' }
+    ) {
+        $v = Get-ReportVerdict @(Get-ReportSections $Text)
+        $v.Verdict | Should -Be $Verdict
+        $v.Confidence | Should -Be $Confidence
+    }
+    It 'does not make up a verdict from <Text>' -ForEach @(
+        @{ Text = 'This was not classified as a true positive.' }
+        @{ Text = "## Findings`n`nA verdict table compares true positive and false positive rates." }
+        @{ Text = "``````kql`n# Verdict: True positive`n``````" }
+        @{ Text = '' }
+    ) { (Get-ReportVerdict @(Get-ReportSections $Text)).Verdict | Should -BeNullOrEmpty }
+    It 'sees that a session reported as succeeded did not do its work: <Text>' -ForEach @(
+        @{ Text = 'Incident 7 could not be investigated because the agent could not access it; no investigation verdict was established.' }
+        @{ Text = 'The agent settled, but its classification could not be retrieved; the outcome remains unverified.' }
+    ) { (Read-Report (New-Output "$Text`n`n## Next steps`n`n- Check access." 'summary')).Problem | Should -Be $Text }
+    It 'keeps a result whose summary names one thing that is not known, when it states a verdict' {
+        (Read-Report (New-Output "The first access could not be determined.`n`n**Verdict:** True positive")).Problem | Should -BeNullOrEmpty
+    }
+    It 'says so when there is no report, or none it can read' {
+        (Read-Report @()).Problem | Should -Match 'without a report\.'
+        (ConvertTo-SessionReport -SessionId 's' -Outputs @() -Total 2).Problem | Should -Match 'can be read here'
+    }
+    It 'takes steps from a table, with the other columns as detail' {
+        $a = @(Get-ReportActions @(Get-ReportSections "## Recommended response actions`n`n| # | Priority | Action | Why |`n|---|:-:|---|---|`n| 1 | High | Isolate ``pc-1`` | It still runs the tool |"))
+        $a.Count | Should -Be 1
+        $a[0].Step | Should -Be 'Isolate pc-1'
+        $a[0].Detail | Should -Be 'Priority: High. Why: It still runs the tool.'
+    }
+    It 'stops at the end of the table, before a second table or a collapsible appendix' {
+        $steps = "### Recommended Response Actions`n`n| Priority | Target | Action |`n|---|---|---|`n| Medium | ``rule-1`` | Check the rule |`n"
+        $other = "| Incident | Alert verdict |`n|---|---|`n| 12 | Unknown |`n"
+        foreach ($text in "$steps`n</details>`n`n<details>`n<summary><strong>Appendix A</strong></summary>`n`n$other", "$steps`n$other", "$steps`n</details>`n`n- Not a step") {
+            $a = @(Get-ReportActions @(Get-ReportSections $text))
+            $a.Count | Should -Be 1
+            $a[0].Step | Should -Be 'Check the rule'
+            $a[0].Detail | Should -Be 'Priority: Medium. Target: rule-1.'
+        }
+        @(Get-ReportSections "<details>`n<summary><strong>Appendix A</strong></summary>`n`nText").Title | Should -Contain 'Appendix A'
+    }
+    It 'keeps the groups of steps, and reads a heading with text under it as a step' {
+        $a = @(Get-ReportActions @(Get-ReportSections "## 6. Recommended actions`n`n### Contain now`n`n1. Disable the account.`n`n### Rotate the keys`n`nThey were read.`n`n## Other`n`n- No"))
+        $a[0].Group | Should -Be 'Contain now'
+        $a[0].Step | Should -Be 'Disable the account.'
+        $a[1].Step | Should -Be 'Rotate the keys'
+        $a[1].Detail | Should -Be 'They were read.'
+        $a.Count | Should -Be 2
+    }
+    It 'takes the steps from the report that states the verdict, before the summary' {
+        $r = Read-Report @((New-Output "Short text.`n`n## Next steps`n`n- From the summary." 'summary'), (New-Output $investigation))
+        $r.Actions[0].Step | Should -Be 'Revoke the active sessions.'
+        $r.Headline | Should -Be 'Short text.'
+    }
+    It 'reads text outputs only, saves nothing, and reports a failure per session' {
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'a'; kind = 'artifact' }, [pscustomobject]@{ id = 'b'; kind = 'artifact' }) }
+        Mock Read-SessionOutput { if ($Uri -like '*/a/content') { [pscustomobject]@{ ContentType = ''; Bytes = [Text.Encoding]::UTF8.GetBytes("# Report`n`n**Verdict:** False positive") } } else { [pscustomobject]@{ ContentType = ''; Bytes = [byte[]](0x50, 0x4B, 3, 4) } } }
+        Mock New-Item { throw 'must not be called' }
+        (Get-SessionReports -SessionIds '11111111-1111-4111-8111-111111111111').Verdict | Should -Be 'False positive'
+        Should -Invoke New-Item -Times 0
+        Mock Get-GraphAll { throw 'Forbidden' }
+        (Get-SessionReports -SessionIds '11111111-1111-4111-8111-111111111111').Error | Should -Be 'Forbidden'
+        @(Get-SessionReports -SessionIds '../x').Count | Should -Be 0
+    }
+}
+
+Describe 'Incident queue' {
+    BeforeAll {
+        function New-Incident([string]$Id, [string]$Severity = 'high', [string]$Status = 'active', [string]$Into) { [pscustomobject]@{ id = $Id; displayName = "Incident title $Id"; severity = $Severity; status = $Status; createdDateTime = "2026-12-1$($Id)T08:00:00Z"; redirectIncidentId = $Into; classification = 'unknown'; incidentWebUrl = 'https://example.com/' } }
+        function New-Session([string]$Id, [string]$Kind, [string]$Value, [string]$Status = 'succeeded', [string]$Detail, [string]$Playbook = 'investigate-incident', [string]$At = '2026-12-20T08:00:00Z') {
+            [pscustomobject]@{ id = $Id; status = $Status; statusDetail = $Detail; createdDateTime = $At; tags = @("playbookId=$Playbook"); inputs = @([pscustomobject]@{ kind = $Kind; value = $Value }) }
+        }
+        function New-Report([string]$Verdict, [string]$Problem, [int]$Outputs = 1) { [pscustomobject]@{ Verdict = $Verdict; Confidence = 'High'; Problem = $Problem; Actions = @([pscustomobject]@{ Group = ''; Step = 'A step'; Detail = '' }); Outputs = $Outputs; Error = '' } }
+        function Get-One([object[]]$Sessions, [hashtable]$Reports = @{}, [bool]$Known = $true) {
+            $i = (Join-IncidentSession -Incidents (New-Incident '1') -Alerts ([pscustomobject]@{ id = 'da1'; incidentId = '1' }) -Sessions $Sessions -SessionsKnown $Known).Incidents
+            ConvertTo-IncidentRow -Incident $i[0] -Reports $Reports
+        }
+    }
+    It 'matches a session by its incident or by one of its alerts, and counts those it cannot match' {
+        $r = Join-IncidentSession -Incidents (New-Incident '1'), (New-Incident '2') -Alerts ([pscustomobject]@{ id = 'da1'; incidentId = '2' }) -Sessions (New-Session 'a' 'defenderIncidentId' '1'), (New-Session 'b' 'defenderTriageAlertId' 'DA1'), (New-Session 'c' 'defenderAlertId' 'da9'), (New-Session 'd' 'keyword' '1')
+        $r.Incidents[0].Sessions.SessionId | Should -Be 'a'
+        $r.Incidents[1].Sessions.SessionId | Should -Be 'b'
+        $r.Incidents[1].Alerts | Should -Be 1
+        $r.Unmatched | Should -Be 1
+        $r.Incidents[0].Link | Should -Be 'https://security.microsoft.com/incident2/1/overview'
+    }
+    It 'gives the sessions of a merged incident to the one it was merged into' {
+        $r = Join-IncidentSession -Incidents (New-Incident '1' -Into '2'), (New-Incident '2') -Alerts @() -Sessions (New-Session 'a' 'defenderIncidentId' '1')
+        @($r.Incidents).Count | Should -Be 1
+        $r.Incidents[0].Sessions.SessionId | Should -Be 'a'
+        $loop = Join-IncidentSession -Incidents (New-Incident '1' -Into '2'), (New-Incident '2' -Into '1') -Alerts @() -Sessions (New-Session 'a' 'defenderIncidentId' '1')
+        @($loop.Incidents).Count | Should -Be 0
+    }
+    It 'shows an incident nobody worked on, and never says so when the sessions could not be read' {
+        (Get-One @()).AgentWork | Should -Be 'No agent yet'
+        (Get-One @() -Known $false).AgentWork | Should -Be 'Not known'
+    }
+    It 'says <Work> for a session that is <Status> <Detail>' -ForEach @(
+        @{ Status = 'running'; Detail = 'inProgress'; Work = 'Working' }
+        @{ Status = 'running'; Detail = 'waitingForInput'; Work = 'Waiting for a person' }
+        @{ Status = 'failed'; Detail = 'stopped'; Work = 'Did not finish' }
+        @{ Status = 'succeeded'; Detail = ''; Work = 'Finished' }
+    ) { (Get-One (New-Session 's' 'defenderIncidentId' '1' $Status $Detail)).AgentWork | Should -Be $Work }
+    It 'does not count a session that got no result as an incident looked after' {
+        $row = Get-One (New-Session 's' 'defenderIncidentId' '1') @{ s = New-Report '' 'It could not be investigated.' }
+        $row.AgentWork | Should -Be 'Did not finish'
+        $row.Reason | Should -Be 'It could not be investigated.'
+        $row.Verdict | Should -BeNullOrEmpty
+        $row.Actions | Should -Be 1
+        Test-IncidentAttention $row | Should -BeTrue
+        (Get-One (New-Session 's' 'defenderIncidentId' '1') @{ s = New-Report '' 'None.' 0 }).AgentWork | Should -Be 'No report'
+    }
+    It 'prefers an investigation to a triaged alert, and an earlier result to a later failure' {
+        $s = @((New-Session 'triage' 'defenderAlertId' 'da1' -Playbook 'triage-alert' -At '2026-12-22T08:00:00Z'), (New-Session 'full' 'defenderIncidentId' '1' -At '2026-12-21T08:00:00Z'), (New-Session 'bad' 'defenderIncidentId' '1' 'failed' -At '2026-12-23T08:00:00Z'))
+        $row = Get-One $s @{ full = New-Report 'True positive'; triage = New-Report 'False positive' }
+        $row.SessionId | Should -Be 'full'
+        $row.Verdict | Should -Be 'True positive'
+        (Get-One $s @{ full = New-Report '' 'It could not be investigated.'; triage = New-Report 'False positive' }).SessionId | Should -Be 'triage'
+    }
+    It 'keeps in Needs attention only what waits for someone' {
+        $row = { param($Work, $Verdict, $Status = 'Active') [pscustomobject]@{ AgentWork = $Work; Verdict = $Verdict; IncidentStatus = $Status } }
+        foreach ($yes in (& $row 'No agent yet'), (& $row 'Did not finish'), (& $row 'Waiting for a person'), (& $row 'Report ready' 'True positive'), (& $row 'Report ready' 'Not stated')) { Test-IncidentAttention $yes | Should -BeTrue }
+        foreach ($no in (& $row 'Working'), (& $row 'Report ready' 'False positive'), (& $row 'Report ready' 'Expected activity'), (& $row 'No agent yet' '' 'Resolved')) { Test-IncidentAttention $no | Should -BeFalse }
+    }
+    It 'puts the highest severity first, then the newest' {
+        $i = (Join-IncidentSession -Incidents (New-Incident '1' 'low'), (New-Incident '2' 'high'), (New-Incident '3' 'informational'), (New-Incident '4' 'high') -Alerts @() -Sessions @()).Incidents
+        @((Get-IncidentRows $i).IncidentId) | Should -Be @('4', '2', '1', '3')
+    }
+    It 'reads incidents, alerts and sessions, and asks the sessions for their inputs' {
+        Mock Get-GraphAll { @(New-Incident '1') } -ParameterFilter { $Uri -like '*security/incidents*' }
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'da1'; incidentId = '1' }) } -ParameterFilter { $Uri -like '*alerts_v2*' }
+        Mock Get-GraphAll { @(New-Session 'a' 'defenderAlertId' 'da1') } -ParameterFilter { $Uri -like '*agenticSecurity/sessions*' }
+        $q = Get-IncidentQueue -Days 7
+        $q.Incidents[0].Sessions[0].Playbook | Should -Be 'Investigate attack'
+        $q.Note | Should -BeNullOrEmpty
+        Should -Invoke Get-GraphAll -ParameterFilter { $Uri -like '*agenticSecurity/sessions*' -and $Uri -like '*$expand=inputs*' }
+    }
+    It 'lists incidents from their alerts when the incident list is refused, and says what it could not read' {
+        Mock Get-GraphAll { throw 'HTTP 403 Forbidden' } -ParameterFilter { $Uri -like '*security/incidents*' -or $Uri -like '*agenticSecurity/sessions*' }
+        Mock Get-GraphAll { @([pscustomobject]@{ id = 'da2'; incidentId = '7'; title = 'Later'; severity = 'low'; status = 'resolved'; createdDateTime = '2026-12-12T08:00:00Z' }, [pscustomobject]@{ id = 'da1'; incidentId = '7'; title = 'First'; severity = 'high'; status = 'new'; createdDateTime = '2026-12-11T08:00:00Z' }) } -ParameterFilter { $Uri -like '*alerts_v2*' }
+        $q = Get-IncidentQueue -Days 7
+        $q.Incidents[0].Title | Should -Be 'Later'
+        $q.Incidents[0].Severity | Should -Be 'high'
+        $q.Incidents[0].Status | Should -Be 'active'
+        $q.Incidents[0].SessionsKnown | Should -BeFalse
+        $q.Note | Should -Match 'SecurityIncident\.Read\.All'
+        $q.Note | Should -Match 'Sessions could not be read'
+    }
+    It 'fails with the permission to ask for when nothing can be read' {
+        Mock Get-GraphAll { throw 'HTTP 403 Forbidden' }
+        { Get-IncidentQueue } | Should -Throw '*SecurityIncident.Read.All*'
+    }
+    It 'reads the reports of open incidents first, up to the limit' {
+        $i = (Join-IncidentSession -Incidents (New-Incident '1' 'high' 'resolved'), (New-Incident '2' 'low'), (New-Incident '3') -Alerts @() -Sessions (New-Session 'a' 'defenderIncidentId' '1'), (New-Session 'b' 'defenderIncidentId' '2')).Incidents
+        @(Get-WantedReports -Incidents $i -Reports @{} -Max 40) | Should -Be @('b', 'a')
+        @(Get-WantedReports -Incidents $i -Reports @{} -Max 1) | Should -Be @('b')
+        @(Get-WantedReports -Incidents $i -Reports @{ b = New-Report 'True positive' } -Max 40) | Should -Be @('a')
+    }
+    It 'counts what is open, has no agent or got no result' {
+        $rows = @([pscustomobject]@{ AgentWork = 'No agent yet'; IncidentStatus = 'Active' }, [pscustomobject]@{ AgentWork = 'Did not finish'; IncidentStatus = 'In progress' }, [pscustomobject]@{ AgentWork = 'No agent yet'; IncidentStatus = 'Resolved' })
+        Get-IncidentCountText -Rows $rows -Shown 2 -Note 'A note.' | Should -Be '2 of 3 incidents shown, 2 open, 1 open with no agent, 1 open where the agent got no result. A note.'
+        @(Select-IncidentRows -Rows $rows -Filter 'No agent yet').Count | Should -Be 1
+        @(Select-IncidentRows -Rows $rows -Filter 'All incidents').Count | Should -Be 3
+    }
+    It 'shows on Home how many open incidents have no agent' {
+        $row = { param($Severity, $Work) [pscustomobject]@{ Severity = $Severity; AgentWork = $Work; IncidentStatus = 'Active' } }
+        $card = { param($rows) @(Get-HomeCards -Data @{ incidents = $rows }) | Where-Object Target -EQ 'Incidents' }
+        $c = & $card @((& $row 'High' 'No agent yet'), (& $row 'Low' 'Working'))
+        $c.Value | Should -Be '1'; $c.Tone | Should -Be 'bad'
+        (& $card @(& $row 'High' 'Not known')).Value | Should -Be '-'
+        (& $card @()).Tone | Should -Be 'ok'
+    }
+    It 'colours the agent work and the verdict' {
+        Initialize-ToneConverter
+        foreach ($p in @{ 'No agent yet' = 'warn'; 'Working' = 'run'; 'Waiting for a person' = 'warn'; 'Did not finish' = 'bad'; 'Report ready' = 'ok'; 'True positive' = 'bad'; 'False positive' = 'ok'; 'Not stated' = 'warn' }.GetEnumerator()) { [PerceptionAudit.ToneConverter]::Tone($p.Key) | Should -Be $p.Value }
+    }
+}
+
+Describe 'Sessions running now' {
+    BeforeAll {
+        function New-ApiSession([string]$Id, [string]$Status = 'running', [string]$Detail = 'inProgress', [string[]]$Tags = @('playbookId=investigate-incident', 'method:Manual'), [string]$At = '2026-12-20T08:00:00Z') {
+            [pscustomobject]@{ id = $Id; status = $Status; statusDetail = $Detail; displayName = "Session $Id"; tags = $Tags; createdDateTime = $At; lastModifiedDateTime = '2026-12-20T08:12:20Z'
+                inputs = @([pscustomobject]@{ kind = 'defenderIncidentId'; value = '7'; displayName = $null }); initiatedBy = [pscustomobject]@{ user = [pscustomobject]@{ displayName = 'Sample Analyst' } } }
+        }
+        function New-Recorded([string]$Id, [string]$At) { ConvertTo-SessionListRow ([pscustomobject]@{ Started = $At; DurationMinutes = 3; StartedBy = '["a@contoso.com"]'; Initiation = 'Started by a user'; Agents = '["Triage Agent"]'; ToolCalls = 2; McpToolCalls = 0; SkillCalls = 0; FailedToolCalls = 0; ModelCalls = 0; OutputMessages = 1; SessionId = $Id }) }
+        Mock Read-RunList { }
+    }
+    It 'knows which statuses mean a session is still going on' {
+        foreach ($yes in 'running', 'running, inProgress', 'running, waitingForInput', 'notStarted') { Test-SessionRunning $yes | Should -BeTrue -Because $yes }
+        foreach ($no in 'succeeded, completed', 'failed, stopped', 'notStarted, completed', 'unknownFutureValue', '') { Test-SessionRunning $no | Should -BeFalse -Because $no }
+    }
+    It 'reads the period with the inputs, and running sessions from before it once' {
+        Mock Get-GraphAll { @(New-ApiSession 'new'), (New-ApiSession 'done' 'succeeded' 'completed') } -ParameterFilter { $Uri -like '*createdDateTime*' -and $Uri -like '*$expand=inputs*' }
+        Mock Get-GraphAll { @(New-ApiSession 'new'), (New-ApiSession 'old' -At '2026-12-01T08:00:00Z') } -ParameterFilter { $Uri -like '*status%20eq%20%27running%27*' }
+        $r = @(Get-LiveSessions -Days 7)
+        $r.SessionId | Should -Be @('new', 'done', 'old')
+        $r[0].Status | Should -Be 'running, inProgress'
+        $r[0].Playbook | Should -Be 'Investigate attack'
+        $r[0].Inputs | Should -Be 'defenderIncidentId: 7'
+        $r[0].Minutes | Should -Be 12
+        $r[0].StartedBy | Should -Be 'Sample Analyst'
+    }
+    It 'reads an unfinished run started here by its id when the list leaves it out' {
+        Mock Get-GraphAll { @(New-ApiSession 'listed') }
+        Mock Read-RunList { [pscustomobject]@{ SessionId = 'mine'; Status = 'running' }, [pscustomobject]@{ SessionId = 'gone'; Status = 'running' }, [pscustomobject]@{ SessionId = 'ended'; Status = 'succeeded' } }
+        Mock Invoke-Graph { if ($Uri -like '*/gone') { throw 'Not found' }; New-ApiSession 'mine' -Tags @('playbookId=triage-alert') }
+        $r = @(Get-LiveSessions)
+        $r.SessionId | Should -Be @('listed', 'mine')
+        $r[1].StartedHow | Should -Be 'Manual'
+        Should -Invoke Invoke-Graph -Times 2 -Exactly
+    }
+    It 'names the starter only when a person started the session' {
+        (ConvertTo-LiveSessionRow (New-ApiSession 'a' -Tags @('playbookId=triage-alert', 'method:Automatic'))).StartedBy | Should -BeNullOrEmpty
+        (ConvertTo-LiveSessionRow (New-ApiSession 'a' -Tags @('playbookId=triage-alert'))).StartedBy | Should -BeNullOrEmpty
+        (ConvertTo-LiveSessionRow (New-ApiSession 'a' -Tags @('playbookId=triage-alert')) -Mine 'a').StartedHow | Should -Be 'Manual'
+    }
+    It 'masks a credential among the inputs' {
+        $s = New-ApiSession 'a'; $s.inputs = @([pscustomobject]@{ kind = 'authentication'; value = 'user:pw'; displayName = $null })
+        (ConvertTo-LiveSessionRow $s).Inputs | Should -Be 'authentication: [masked]'
+    }
+    It 'lists a running session that has no activity record, without made-up counts' {
+        $rows = @(Join-LiveSession -Rows @(New-Recorded 's1' '2026-12-19T08:00:00.000Z') -Live @((ConvertTo-LiveSessionRow (New-ApiSession 's2')), (ConvertTo-LiveSessionRow (New-ApiSession 'S1' 'succeeded' 'completed'))))
+        $rows.SessionId | Should -Be @('s2', 's1')
+        $rows[0].Status | Should -Be 'running, inProgress'
+        $rows[0].ModelCalls | Should -Be $null
+        $rows[0].Initiation | Should -Be 'Started by a user'
+        $rows[1].Status | Should -Be 'succeeded, completed'
+        $rows[1].Agents | Should -Be 'Triage Agent'
+        $rows[1].StartedBy | Should -Be 'a@contoso.com'
+        @($rows[0].PSObject.Properties.Name) | Should -Be @($rows[1].PSObject.Properties.Name)
+    }
+    It 'lists running sessions when there is no activity record at all, and leaves the rows alone when Perception was not read' {
+        @(Join-LiveSession -Rows $null -Live (ConvertTo-LiveSessionRow (New-ApiSession 's2'))).Count | Should -Be 1
+        $r = New-Recorded 's1' '2026-12-19T08:00:00.000Z'
+        @(Join-LiveSession -Rows $r)[0].PSObject.Properties.Name | Should -Not -Contain 'Status'
+        @(Join-LiveSession).Count | Should -Be 0
+    }
+    It 'takes the current status over the one read with the playbooks, and keeps what only that read has' {
+        $mcp = [pscustomobject]@{ SessionId = 's2'; PlaybookKey = 'my-own'; Playbook = 'Own'; StartedHow = 'Automatic'; Status = 'running'; Inputs = 'An article' }
+        $live = [pscustomobject]@{ SessionId = 's2'; PlaybookKey = 'my-own'; Playbook = 'My own'; StartedHow = 'Not recorded'; Status = 'succeeded, completed'; Inputs = ''; Created = '2026-12-20T08:00:00.000Z'; Minutes = 1; StartedBy = '' }
+        $r = @(Join-LiveSession -Live $live -McpSessions $mcp, ([pscustomobject]@{ SessionId = 'outside'; Status = 'succeeded' }) -Names @{ 'my-own' = 'Our playbook' })
+        $r.Count | Should -Be 1
+        $r[0].Status | Should -Be 'succeeded, completed'
+        $r[0].Playbook | Should -Be 'Our playbook'
+        $r[0].Inputs | Should -Be 'An article'
+        $r[0].Initiation | Should -Be 'Automated or started by another agent'
+    }
+    It 'says how many run now, how many have no records yet, and what could not be read' {
+        $rows = @([pscustomobject]@{ Status = 'running'; ModelCalls = $null }, [pscustomobject]@{ Status = 'succeeded'; ModelCalls = 0 })
+        Get-SessionCountText -Rows $rows -Shown 1 | Should -Be '1 of 2 sessions, 1 running now. 1 without activity records, which arrive some time after the work'
+        Get-SessionCountText -Rows $rows -Shown 1 -Failed $true | Should -Be '1 of 2 sessions, 1 running now'
+        Get-SessionCountText -Rows $rows -Shown 1 -Loading $true | Should -BeLike '*Loading the activity records'
+        Get-SessionCountText -Rows @([pscustomobject]@{ ModelCalls = 4 }) -Shown 1 -Problem 'Forbidden' | Should -Be '1 of 1 sessions. Running sessions could not be read: Forbidden'
+    }
+    It 'leaves room for other work beside the queries of a refresh, and reads what runs now first' {
+        $script:MaxWork | Should -BeGreaterThan 8
+        $body = (Get-Command Start-ConsoleRefresh).Definition
+        $body.IndexOf('Start-LiveLoad') | Should -BeLessThan $body.IndexOf('Start-ConsoleWork -Label $k')
+    }
+    It 'counts them on Home once' {
+        $live = @((ConvertTo-LiveSessionRow (New-ApiSession 's2')), (ConvertTo-LiveSessionRow (New-ApiSession 's1' 'succeeded')))
+        $card = @(Get-HomeCards -Data @{ sessions = @([pscustomobject]@{ SessionId = 's1'; StartedBy = '[]' }); live = $live })[0]
+        $card.Value | Should -Be '2'
+        $card.Note | Should -Be '1 running now. 1 started by a person, 1 by an agent or automation'
+    }
+    It 'does not call a session automated before it knows who started it' {
+        @(Get-SessionLabels ([pscustomobject]@{ Initiation = 'Not known yet'; StartedBy = '' })).Text | Should -Be 'Starter not known yet'
+        @(Get-SessionLabels ([pscustomobject]@{ Initiation = 'Started by a user'; StartedBy = '' })).Text | Should -Be 'Started by a person'
+    }
+    It 'reads again each minute while one runs, else every five, and only while its page is open' {
+        $keep = $script:Ui, $script:LiveSessions, $script:LiveReadAt, $script:MissingScopes
+        try {
+            $script:Ui = @{ Window = [pscustomobject]@{ WindowState = 'Normal' }; PageHome = [pscustomobject]@{ Visibility = 'Collapsed' }; PageIncidents = [pscustomobject]@{ Visibility = 'Collapsed' }; PageSessions = [pscustomobject]@{ Visibility = 'Visible' } }
+            $script:LiveBusy = $false; $script:MissingScopes = @(); $now = Get-Date; $script:LiveReadAt = $now.AddSeconds(-60)
+            $script:LiveSessions = @([pscustomobject]@{ Status = 'running' }); Test-LiveDue -Now $now | Should -BeTrue
+            $script:LiveSessions = @([pscustomobject]@{ Status = 'succeeded' }); Test-LiveDue -Now $now | Should -BeFalse
+            Test-LiveDue -Now $now.AddMinutes(5) | Should -BeTrue
+            $script:Ui.Window.WindowState = 'Minimized'; Test-LiveDue -Now $now.AddMinutes(5) | Should -BeFalse
+            $script:Ui.Window.WindowState = 'Normal'; $script:Ui.PageSessions.Visibility = 'Collapsed'; Test-LiveDue -Now $now.AddMinutes(5) | Should -BeFalse
+            $script:Ui.PageSessions.Visibility = 'Visible'; $script:MissingScopes = @('Perception.Read.All'); Test-LiveDue -Now $now.AddMinutes(5) | Should -BeFalse
+        } finally { $script:Ui, $script:LiveSessions, $script:LiveReadAt, $script:MissingScopes = $keep }
+    }
+}
+
+Describe 'Details of an MCP or API client' {
+    BeforeAll {
+        function New-SignIn([hashtable]$With = @{}) {
+            $r = [ordered]@{ SignIn = '2026-12-20T08:00:00.000Z'; User = 'dana@contoso.com'; Application = 'Visual Studio Code'; ApplicationId = 'a1'; ErrorCode = 0; LogonType = '["interactiveUser"]'; IpAddress = '192.0.2.10'; Country = 'SE'; City = 'Stockholm'
+                DeviceName = 'pc-1'; OSPlatform = 'Windows 11'; DeviceTrustType = 'AzureAd'; IsManaged = 1; IsCompliant = 0; ClientAppUsed = 'Mobile Apps and Desktop clients'; Browser = 'Edge 143'; UserAgent = 'agent'; AuthenticationRequirement = 'multiFactorAuthentication'
+                ConditionalAccessStatus = 0; ConditionalAccessPolicies = '[{"displayName":"Require MFA","result":"success"},{"displayName":"Other","result":"notApplied"}]'; RiskLevel = 1; RiskEventTypes = '[]'; RiskState = 0; IsGuestUser = 'False'; CorrelationId = 'c1'; RequestId = 'r1' }
+            foreach ($k in $With.Keys) { $r[$k] = $With[$k] }
+            [pscustomobject]$r
+        }
+    }
+    It 'shows a sign-in in words' {
+        $r = ConvertTo-ClientSignInRow (New-SignIn)
+        $r.Result | Should -Be 'Succeeded'; $r.Reason | Should -BeNullOrEmpty; $r.SignInType | Should -Be 'By the person'
+        $r.Location | Should -Be 'Stockholm, SE'; $r.Device | Should -Be 'pc-1, Windows 11'; $r.MultifactorRequired | Should -Be 'Yes'
+        $r.ConditionalAccess | Should -Be 'Applied'; $r.ConditionalAccessPolicies | Should -Be 'Require MFA (success)'
+        $r.RiskLevel | Should -Be 'None'; $r.RiskEvents | Should -BeNullOrEmpty; $r.DeviceManaged | Should -Be 'Yes'; $r.DeviceCompliant | Should -Be 'No'; $r.GuestUser | Should -Be 'No'
+    }
+    It 'gives the reason of a failed sign-in, or its code when the code is not a common one' {
+        $r = @(ConvertTo-ClientSignInRow (New-SignIn @{ ErrorCode = 53003; ConditionalAccessStatus = 1; LogonType = '["nonInteractiveUser"]' }), (New-SignIn @{ ErrorCode = '999999' }))
+        $r[0].Result | Should -Be 'Failed'; $r[0].Reason | Should -Be 'Blocked by Conditional Access (53003)'; $r[0].ConditionalAccess | Should -Be 'Failed'; $r[0].SignInType | Should -Be 'Automatic'
+        $r[1].Reason | Should -Be 'Microsoft Entra error 999999'
+    }
+    It 'leaves what Entra did not record empty instead of no' {
+        $empty = @{}; foreach ($p in (New-SignIn).PSObject.Properties.Name) { $empty[$p] = $null }
+        $r = ConvertTo-ClientSignInRow (New-SignIn $empty)
+        @($r.PSObject.Properties | Where-Object { "$($_.Value)" }).Count | Should -Be 0
+    }
+    It 'keeps policy text it cannot read' {
+        Format-AppliedPolicy 'not json' | Should -Be 'not json'
+        Format-AppliedPolicy '["a"]' | Should -Be '["a"]'
+        Format-AppliedPolicy '[]' | Should -BeNullOrEmpty
+    }
+    It 'sums up the sign-ins' {
+        $rows = @(ConvertTo-ClientSignInRow (New-SignIn), (New-SignIn @{ IpAddress = '192.0.2.11'; City = ''; Country = 'NO'; ErrorCode = 50126; RiskLevel = 100 }))
+        Get-ClientSummary -Rows $rows -Period '7 days' | Should -Be '2 sign-ins in the last 7 days, 1 failed. IP addresses: 2. From: Stockholm, SE; NO. 1 carried a sign-in risk.'
+        Get-ClientSummary -Rows $null -Period '7 days' | Should -Be 'No sign-ins recorded in the last 7 days.'
+    }
+    It 'adds the playbook and status the Sessions list has to a session' {
+        $q = @([pscustomobject]@{ Started = 't'; SessionId = 's1'; SignIn = 'u'; MinutesAfterSignIn = 4; Agents = '["Main Agent"]' }, [pscustomobject]@{ Started = 't'; SessionId = 's2'; SignIn = 'u'; MinutesAfterSignIn = 9; Agents = '["Main Agent"]' })
+        $r = @(ConvertTo-ClientSessionRow -Rows $q -Sessions ([pscustomobject]@{ SessionId = 's1'; Playbook = 'Investigate attack'; Status = 'running'; Agents = 'Main Agent, Triage Agent' }))
+        $r[0].Playbook | Should -Be 'Investigate attack'; $r[0].Agents | Should -Be 'Main Agent, Triage Agent'
+        $r[1].Status | Should -BeNullOrEmpty; $r[1].Agents | Should -Be 'Main Agent'
+        @(ConvertTo-ClientSessionRow -Rows $null).Count | Should -Be 0
+    }
+    It 'shows lists as plain text and leaves the other values as they are' {
+        $r = ConvertTo-PlainListRow ([pscustomobject]@{ Agents = '["Main Agent","Triage Agent"]'; FailureCodes = '[]'; SignIns = 6; User = 'dana@contoso.com' })
+        $r.Agents | Should -Be 'Main Agent, Triage Agent'; $r.FailureCodes | Should -BeNullOrEmpty; $r.SignIns | Should -Be 6; $r.User | Should -Be 'dana@contoso.com'
+        @(Get-QueryViews 'Activity' | Where-Object { $_.PSObject.Properties['PlainLists'] }).Query | Should -Be 'perception-mcp-clients'
+    }
+    It 'reads the same sign-ins as the view, for one user and client' {
+        $view = Get-QueryText 'perception-mcp-clients'
+        foreach ($name in 'perception-mcp-client-signins', 'perception-mcp-client-sessions') {
+            $text = Get-QueryText $name
+            foreach ($p in 'window', 'userName', 'applicationId') { $text | Should -Match "(?m)^let $p = " }
+            foreach ($same in 'let securityCopilotApi = "[^"]+";', '\| where tostring\(column_ifexists[^\r\n]+') { [regex]::Match($text, $same).Value | Should -Be ([regex]::Match($view, $same).Value) }
+        }
+        [regex]::Match((Get-QueryText 'perception-mcp-client-sessions'), 'let followMinutes = \d+;').Value | Should -Be ([regex]::Match($view, 'let followMinutes = \d+;').Value)
+    }
+    It 'has the window and its button in the console layout' {
+        { [xml]$script:ClientXaml.Replace('STYLES', '') } | Should -Not -Throw
+        $script:MainXaml | Should -Match 'x:Name="ActivityClient"'
     }
 }

@@ -10,6 +10,9 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 - **Run playbook...** starts **Run web pen test** and **Protect web app**, through the Perception MCP server. Enter the verified domain, the paths or subdomains to leave out and the security tests to run, and confirm that you are authorised to test the application. The console always asks for approval of the test plan and of risky actions; sign-in details, request headers, code-scanning findings and autonomous mode stay in the Defender portal.
 - A playbook that the Perception MCP server lists with an input that also needs a title, such as a threat intelligence article, can be started by choosing the item from the list.
 - For a playbook only the Defender portal offers, **Start in Defender** opens that playbook there.
+- **Check access** on the Agents page shows why an agent's sessions can fail: its identity or agent user is disabled or gone, it holds no Defender role, its role lacks a permission that Microsoft Learn says the agent needs, or it is in no security group and so cannot reach devices in device groups. It only reads. It needs one more permission, `RoleManagement.Read.Defender`; run `-SignIn` once to consent to it.
+- **Incidents**, a new page, lists the Defender incidents of the period with what Perception agents did on each, the verdict and confidence in the agent's report, and the actions it suggests. It opens on what needs attention: incidents with no agent, sessions that got no result or wait for a person, and verdicts to act on. A session that Perception reports as succeeded although its report says it could not do the work is shown as **Did not finish**. In Run mode, **Investigate...** opens the Run window with the incident filled in. Home shows how many open incidents have no agent. The page uses `SecurityIncident.Read.All` and `SecurityAlert.Read.All`; run `-SignIn` once to consent to them.
+- **Details...** in the MCP and API clients view, on the Activity page, opens each sign-in behind a row: result and reason, IP address, place, device, client software, Conditional Access and risk. A second tab lists the sessions the same user started within an hour, which can be opened from there.
 
 ### Changes
 
@@ -20,9 +23,11 @@ What changed in the Microsoft Perception Operation Console, newest first. The to
 - Exports of a session's timeline and transcript hold the rows shown, in that order.
 - The confirmation before a run through the Perception MCP server names the account signed in there.
 - Closing the console while a playbook is being started or an evidence pack is saved asks first.
+- Opening a session or its results during a refresh no longer waits for the hunting queries to finish.
 
 ### Bug fixes
 
+- **Sessions in progress were missing from the Sessions page and from Home**, because both read only the activity records, which arrive some time after the work. They are now also read from the Perception API, with their status, playbook and inputs, and read again every minute while one is running. **Running now** in the filter shows only those. The playbook, status and inputs of every session no longer need Load playbooks.
 - **Two tenants whose names give the same folder name were collected into one folder**, which mixed their evidence.
 - **Sign-in details and request headers of a session could be shown** in the inputs that the Sessions page reads from the Perception MCP server, and in an input's display name in an evidence pack. They are now masked there too.
 - **Typing `[` in the search of a session window closed the console**, and so did losing the network while it checked a run. An error no longer closes it.

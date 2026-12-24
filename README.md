@@ -40,13 +40,14 @@ Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downlo
 
 | Page | What it shows | What you can do |
 |---|---|---|
-| Home | Sessions and how many a person started, model and tool calls with failures, agents with active risk indicators, MCP and API clients, playbooks, changes made by agents, and the work per agent | Select a card to open the page behind it; choose the period at the top |
-| Sessions | Every session in the period: start, minutes, who started it, and after Load playbooks the playbook it ran, how it was started, its status and its named inputs (such as the threat intelligence article), agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter by how it was started, export, open a session, or open it in Defender |
+| Home | Sessions, how many run now and how many a person started, open incidents with no agent, model and tool calls with failures, agents with active risk indicators, MCP and API clients, playbooks, changes made by agents, and the work per agent | Select a card to open the page behind it; choose the period at the top |
+| Incidents | Defender incidents created in the period, highest severity first: what Perception agents did on each, the verdict and confidence in the agent's report, and the actions it suggests (see [Incidents](#incidents)) | Check now, filter to what needs attention, search, open in Defender, open its session, export; in Run mode, Investigate... |
+| Sessions | Every session in the period, and those running now (see [Running sessions](#running-sessions)): start, the playbook it ran, how it was started, its status, its inputs, minutes, who started it, agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter to what is running now or by how it was started, Load playbooks for the playbook names and inputs only the Perception MCP server has, export, open a session, or open it in Defender |
 | Session window | Summary, Timeline (every observability record, tool run with its input, Graph request and sign-in), Tools, Outputs, and Transcript (every agent message, tool request with its arguments, and tool output; choose Approvals for each approval request, the decision and the user id of the person who gave it) | Open in Defender, search, export the rows shown, save the session's evidence pack (with the transcript once it has been loaded) |
-| Agents | Each Perception agent from the Agent 365 registry: coverage, active risk indicators, platform, lifecycle, agent user, events and tool calls, always for the last 30 days; the panel beside the list shows the selected agent's details | Search, export, open the agent's activity, risks or sessions |
+| Agents | Each Perception agent from the Agent 365 registry: coverage, active risk indicators, platform, lifecycle, agent user, events and tool calls, always for the last 30 days; the panel beside the list shows the selected agent's details, and after **Check access** what the agent can reach and what it is missing (see [Agent access](#agent-access)) | Check access, search, export, open the agent's activity, risks or sessions |
 | Playbooks | Every Perception playbook, whether it can be run from the console and if not why, its agents and inputs, and how many sessions in the period ran it, started by a person or automatically; read from the Perception MCP server after a browser sign-in and from the Perception API, plus the playbooks only the Defender portal offers | Load playbooks, search, its sessions, open in Defender, export; in Run mode, Run playbook... |
 | Approvals | Requests from agents that wait for a person, longest wait first, with the agent, playbook, session, how long it has waited and the request in full. Read from the Perception MCP server after a browser sign-in; the console does not answer requests | Check now, search, open in Defender to answer there, details, export |
-| Activity | One view at a time: tool calls per agent, failed calls and why, what each agent worked on (incidents, alerts, devices, users and more, by name), objects touched through Microsoft Graph, Defender data tool calls with their inputs (last 2 days at most), risk indicators with their evidence, sign-ins, API calls, and MCP and API clients | Choose the view and an agent, search, export; in All tool calls per agent, double-click a row for each call and its session |
+| Activity | One view at a time: tool calls per agent, failed calls and why, what each agent worked on (incidents, alerts, devices, users and more, by name), objects touched through Microsoft Graph, Defender data tool calls with their inputs (last 2 days at most), risk indicators with their evidence, sign-ins, API calls, and MCP and API clients | Choose the view and an agent, search, export; in All tool calls per agent, double-click a row for each call and its session; in MCP and API clients, for each sign-in (address, place, device, Conditional Access and risk) and the sessions its user started within an hour |
 | Changes | Whether each agent only read or also changed something; actions agents submitted or decided, and who approved them; changes in Entra, Conditional Access, PIM and Intune; agent setup and role changes; and Perception billing setup and Azure budgets | Choose the view and an agent, search, export |
 | Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
 
@@ -112,14 +113,66 @@ Delegated Microsoft Graph permissions, requested only for the sources a run need
 | `Application.Read.All`, `User.Read.All` | Agent identities, agent users, owners, sponsors |
 | `AuditLog.Read.All` | Entra sign-ins and directory audits |
 | `AuditLogsQuery.Read.All` | The Purview audit search |
+| `RoleManagement.Read.Defender` | **Check access** on the Agents page: the Defender roles each agent holds |
+| `SecurityIncident.Read.All`, `SecurityAlert.Read.All` | The Incidents page: the incident list, and the alerts that tie a session to its incident |
 
 The session transcript comes from the Perception MCP server, which takes a token for a different resource: `Perception.Operate.All` on the Security Copilot API (`https://api.securitycopilot.microsoft.com`). The tool gets it with a second sign-in in the browser, through the same app as the first. Whether this permission needs administrator approval depends on the tenant's consent policy; where it does and none has been given, the transcript is reported as not available and everything else still runs. The tool calls only the MCP server's read tools; only [Run mode](#run-mode) also calls the one that starts a session.
 
 This sign-in, and the Azure sign-in for Run mode, is asked for once. It is then saved in `%LOCALAPPDATA%\Perception-Operation-Console\signin`, in a file Windows encrypts so that only your Windows account on this computer can read it, and later loads, transcripts and console restarts refresh it without a browser page until the tenant's sign-in policy ends it. `-SignIn` clears it, and so does deleting the folder.
 
-Each Graph permission needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
+Each Graph permission needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All`, `AuditLogsQuery.Read.All`, `RoleManagement.Read.Defender`, `SecurityIncident.Read.All` or `SecurityAlert.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
 
 The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender. **Changes made by agents** also works without them: Entra changes, including Conditional Access and PIM, are then read from the Entra audit log in Microsoft Graph with `AuditLog.Read.All`, and Intune changes are not included.
+
+### Agent access
+
+**Check access** on the Agents page compares what each agent holds with what its page on Microsoft Learn asks for. It only reads: roles are changed in the Defender portal, groups and identities in Entra.
+
+| Access | Meaning |
+|---|---|
+| OK | Its Defender role has every permission Microsoft Learn lists for the agent |
+| Missing permissions | Its role lacks the permissions named under **Missing** |
+| No role | No Defender role is assigned to the agent identity, its agent user or their groups |
+| Blocked | The agent identity or agent user is disabled in Entra, so its sessions fail |
+| Not found | The agent identity or agent user is no longer in Entra |
+| Check by hand | Part of its access comes from an Entra role or could not be read; the note says which |
+| No published list | It holds a role, but Microsoft publishes no permission list for this agent |
+| Separate setup | Recon Agent and the web app agents: their access comes from their own setup, not from a Defender role |
+| Not checked | The Defender roles, its agent user or its groups could not be read |
+
+**Data sources** are the ones the role covers. **Device groups** names the security groups the agent is in; which device groups allow them is shown only in the Defender portal, under the device group settings. The check does not cover Microsoft Sentinel workspaces, Purview roles for data loss prevention alerts, or which data sources use Defender unified role-based access control.
+
+### Running sessions
+
+Agents, tool calls and model calls come from the Agent 365 activity records, which arrive some time after the work. The console therefore also reads the sessions from the Perception API, so a session is listed as soon as Perception reports it, with its status, playbook and inputs.
+
+- Until its records arrive, a session shows no agents or counts, and the line above the list says how many are in that state.
+- **Running now** in the filter shows only sessions in progress, including one that waits for a person (`running, waitingForInput`) and one that started before the period.
+- While Home, Incidents or Sessions is open, the list of sessions is read again every minute if one is running and every five minutes otherwise. When a session starts or ends, the Incidents page is read again too.
+- The Perception API returns the sessions the signed-in account may see. It needs `Perception.Read.All`; without it, only sessions with activity records are listed.
+
+### Incidents
+
+The Incidents page shows which Defender incidents Perception agents have worked on and what they concluded. A session belongs to an incident when its input was the incident or one of its alerts.
+
+| Agent work | Meaning |
+|---|---|
+| No agent yet | No session in the period had this incident or one of its alerts as input |
+| Working | An agent is at work on it now |
+| Waiting for a person | The agent asked a question or for an approval: answer it in the Defender portal |
+| Finished | The session ended, and its report has not been read yet or could not be read |
+| Report ready | Its report has been read: see the verdict and the suggested actions beside the list |
+| Did not finish | The session failed or was stopped, or Perception reports it as succeeded while its report says it could not do the work |
+| No report | The session ended without a report the console can read; its transcript may hold the findings |
+| Not known | The sessions could not be read |
+
+- **Needs attention**, the view the page opens with, holds the open incidents with no agent, those where the agent got no result or waits for a person, and those with a verdict other than false positive or expected activity.
+- The **verdict** and the **suggested actions** are read from the report the agents wrote. Reports have no fixed layout: a verdict is shown only when the report states one, otherwise **Not stated**. Check every action before you act. The console carries out none of them and changes nothing on the incident.
+- When several sessions worked on an incident, the result of Investigate attack is preferred to a triaged alert, and a newer result to an older one.
+- Reports are read when the page is opened, 40 at first and the others when you select their incident. They are kept in memory and not saved to disk.
+- Without `SecurityIncident.Read.All` the page lists incidents as their alerts describe them, under the title of the latest alert.
+- In [Run mode](#run-mode), **Investigate...** opens the Run window with Investigate attack and the incident filled in. Nothing starts until you confirm there.
+- Triage can also run without the console: the Triage Agent triages new alerts by itself, and Investigate attack has an automation rule in the Defender portal.
 
 ## Run mode
 

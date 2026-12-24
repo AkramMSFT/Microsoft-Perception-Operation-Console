@@ -1,0 +1,20 @@
+// Each sign-in to the Security Copilot API behind one row of perception-mcp-clients.kql: when, from which address, place, device and client, and what Conditional Access and risk detection made of it
+// Set userName to the user principal name and applicationId to the client's application id. Entra leaves a field empty when it did not record it, which is common for the device of an automatic token renewal
+let window = 30d;
+let userName = "";
+let applicationId = "";
+let securityCopilotApi = "bb3d68c2-d09e-4455-94a0-e323996dbaa3";
+EntraIdSignInEvents
+| where Timestamp > ago(window)
+| where tostring(column_ifexists("ResourceId", "")) == securityCopilotApi or ResourceDisplayName == "Security Copilot API"
+| where isnotempty(AccountUpn) and not(AccountUpn startswith "SecurityCopilotAgentUser-")
+| where isempty(userName) or AccountUpn =~ userName
+| where isempty(applicationId) or tostring(ApplicationId) =~ applicationId
+| project SignIn = Timestamp, User = AccountUpn, Application, ApplicationId, ErrorCode, LogonType = tostring(LogonType),
+          IpAddress = tostring(IPAddress), Country = tostring(Country), City = tostring(City),
+          DeviceName = tostring(DeviceName), OSPlatform = tostring(OSPlatform), DeviceTrustType = tostring(DeviceTrustType), IsManaged = toint(IsManaged), IsCompliant = toint(IsCompliant),
+          ClientAppUsed = tostring(ClientAppUsed), Browser = tostring(Browser), UserAgent = tostring(UserAgent),
+          AuthenticationRequirement = tostring(AuthenticationRequirement), ConditionalAccessStatus = toint(ConditionalAccessStatus), ConditionalAccessPolicies = tostring(ConditionalAccessPolicies),
+          RiskLevel = toint(RiskLevelAggregated), RiskEventTypes = tostring(RiskEventTypes), RiskState = toint(RiskState), IsGuestUser = tostring(IsGuestUser),
+          CorrelationId = tostring(CorrelationId), RequestId = tostring(RequestId)
+| order by SignIn desc
